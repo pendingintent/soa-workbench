@@ -217,6 +217,30 @@ def _record_schedule_timeline_audit(
     )
 
 
+def _record_study_design_audit(
+    soa_id: int,
+    action: str,
+    study_design_id: Optional[int],
+    before: Optional[Dict[str, Any]] = None,
+    after: Optional[Dict[str, Any]] = None,
+    cur=None,
+):
+    """Audit a write to the study-level design fields on ``soa``
+    (services.studies.STUDY_DESIGN_COLUMNS); study_design_id is the
+    soa id."""
+    _record_audit(
+        "study_design_audit",
+        "study_design_id",
+        "study design",
+        soa_id,
+        action,
+        study_design_id,
+        before,
+        after,
+        cur=cur,
+    )
+
+
 def _record_eligibility_criterion_audit(
     soa_id: int,
     action: str,

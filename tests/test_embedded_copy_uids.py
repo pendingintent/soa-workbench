@@ -358,3 +358,24 @@ def test_scope_location_alias_code_avoids_stored_alias_codes():
         k for k in _ids(build_usdm_amendments(soa_id)) if k.startswith("AliasCode_")
     }
     assert fresh not in alias_ids
+
+
+def test_visit_without_encounter_uid_does_not_break_encounters(offline_ct):
+    """A legacy visit row with no encounter_uid cannot own an embedded
+    copy (copies are keyed on the owner uid). Its rule is left out,
+    and the other encounters still export."""
+    soa_id = _new_soa("Visit without uid")
+    rule = _rule(soa_id, 1)
+    _visit(soa_id, 1, rule, None)
+    _visit(soa_id, 2, rule, None)
+    _exec(
+        "UPDATE visit SET encounter_uid=NULL WHERE soa_id=? AND name='V2'",
+        (soa_id,),
+    )
+
+    encounters = build_usdm_encounters(soa_id)
+
+    assert len(encounters) == 2
+    by_name = {e["name"]: e for e in encounters}
+    assert by_name["V1"]["transitionStartRule"]["id"] == rule
+    assert by_name["V2"]["transitionStartRule"] is None

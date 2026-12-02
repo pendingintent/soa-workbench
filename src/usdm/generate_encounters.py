@@ -88,7 +88,19 @@ def build_usdm_encounters(soa_id: int) -> List[Dict[str, Any]]:
         - instanceType: "Encounter"
     """
     conn = _connect()
-    cur = conn.cursor()
+    try:
+        out = _build_encounters(conn.cursor(), soa_id)
+        # Persist any embedded copy uids allocated while building.
+        conn.commit()
+        return out
+    finally:
+        # On an error the uncommitted allocations are rolled back
+        # and the write lock released, not held until garbage
+        # collection.
+        conn.close()
+
+
+def _build_encounters(cur: Any, soa_id: int) -> List[Dict[str, Any]]:
     cur.execute(
         "SELECT name,label,order_index,encounter_uid,description,type,environmentalSettings,scheduledAtId,transitionStartRule,transitionEndRule,contactModes FROM visit WHERE soa_id=?",
         (soa_id,),
@@ -298,8 +310,6 @@ def build_usdm_encounters(soa_id: int) -> List[Dict[str, Any]]:
         if timing_uid:
             encounter["scheduledAtId"] = timing_uid
         out.append(encounter)
-    conn.commit()
-    conn.close()
     return out
 
 

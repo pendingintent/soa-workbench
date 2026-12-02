@@ -80,6 +80,7 @@ STANDARD = [
     ("_record_indication_audit", "indication_audit", "indication_id"),
     ("_record_person_audit", "person_audit", "person_id"),
     ("_record_study_identifier_audit", "study_identifier_audit", "si_id"),
+    ("_record_study_design_audit", "study_design_audit", "study_design_id"),
 ]
 SOA_ID = 990001
 

@@ -580,8 +580,21 @@ def embed_transition_rule(
     slot: str,
     first_owners: Dict[str, Tuple[str, str]],
 ) -> Optional[Dict[str, Any]]:
-    """Return rule as embedded under owner_uid.slot with a unique id."""
+    """Return rule as embedded under owner_uid.slot with a unique id.
+
+    An owner with no uid (a legacy visit row) cannot own an embedded
+    copy, since copies are keyed on the owner uid; its rule is left
+    out rather than failing the whole export.
+    """
     if not rule:
+        return None
+    if not owner_uid:
+        logger.warning(
+            "SOA %s: %s %s has no owner uid; left out of the export",
+            soa_id,
+            slot,
+            rule["id"],
+        )
         return None
     claim = first_owners.get(rule["id"]) == (owner_uid, slot)
     return embed_with_owned_ids(cur, soa_id, owner_uid, slot, rule, claim=claim)

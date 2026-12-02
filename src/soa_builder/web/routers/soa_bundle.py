@@ -23,6 +23,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 
 from ..db import _connect
 from ..utils import dedupe_extension_attribute_uids
+from .concept_groups import _next_group_uid
 
 router = APIRouter()
 ui_router = APIRouter()
@@ -179,6 +180,140 @@ def _export_table(cur, table: str, soa_id: int) -> List[Dict[str, Any]]:
     return [{cols[i]: row[i] for i in keep} for row in cur.fetchall()]
 
 
+# Concept groups have no soa_id: they are shared by every study on a
+# workbench, and custom ones are numbered across it (ConceptGroup_N).
+# Study rows point at them by this column, so a bundle carries the
+# groups it points at under "concept_groups" and import matches or
+# recreates them (_import_concept_groups).
+_CONCEPT_GROUP_UID_COL = "concept_group_uid"
+_CONCEPT_GROUP_COLUMNS = (
+    "concept_group_uid",
+    "name",
+    "label",
+    "description",
+    "source",
+    "cdisc_scheme_id",
+    "cdisc_scheme_name",
+    "cdisc_value_id",
+)
+
+
+def _export_concept_groups(cur, bundle: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Every concept group the bundle's rows refer to, with its
+    concepts."""
+    uids = sorted(
+        {
+            row[_CONCEPT_GROUP_UID_COL]
+            for table in _EXPORT_TABLES
+            for row in bundle.get(table) or []
+            if row.get(_CONCEPT_GROUP_UID_COL)
+        }
+    )
+    groups = []
+    for uid in uids:
+        cur.execute(
+            f"SELECT {','.join(_CONCEPT_GROUP_COLUMNS)} FROM concept_group"
+            " WHERE concept_group_uid=?",
+            (uid,),
+        )
+        row = cur.fetchone()
+        if not row:
+            continue
+        cur.execute(
+            "SELECT concept_code, concept_title FROM concept_group_concept"
+            " WHERE concept_group_uid=? ORDER BY id",
+            (uid,),
+        )
+        concepts = [
+            {"concept_code": code, "concept_title": title}
+            for code, title in cur.fetchall()
+        ]
+        groups.append({**dict(zip(_CONCEPT_GROUP_COLUMNS, row)), "concepts": concepts})
+    return groups
+
+
+def _group_signature(cur, uid: str) -> Optional[Tuple[Any, frozenset]]:
+    """(name, concept codes) of a stored group, or None if absent."""
+    cur.execute("SELECT name FROM concept_group WHERE concept_group_uid=?", (uid,))
+    row = cur.fetchone()
+    if not row:
+        return None
+    cur.execute(
+        "SELECT concept_code FROM concept_group_concept WHERE concept_group_uid=?",
+        (uid,),
+    )
+    return row[0], frozenset(r[0] for r in cur.fetchall())
+
+
+def _insert_concept_group(cur, uid: str, group: Dict[str, Any]) -> None:
+    values = {c: group.get(c) for c in _CONCEPT_GROUP_COLUMNS}
+    values["concept_group_uid"] = uid
+    cur.execute(
+        f"INSERT INTO concept_group ({','.join(values)})"
+        f" VALUES ({','.join('?' * len(values))})",
+        list(values.values()),
+    )
+    for concept in group.get("concepts") or []:
+        cur.execute(
+            "INSERT OR IGNORE INTO concept_group_concept"
+            " (concept_group_uid, concept_code, concept_title) VALUES (?,?,?)",
+            (uid, concept.get("concept_code"), concept.get("concept_title")),
+        )
+
+
+def _import_concept_groups(cur, groups: List[Dict[str, Any]]) -> Dict[str, str]:
+    """Match or create each bundled group; return {bundle uid: uid here}.
+
+    A CDISC group's uid comes from its CDISC scheme and value ids, so
+    the group with that uid is the same group even when a later sync
+    changed its concepts; it is reused, or created when absent. A
+    custom group is reused when the group with its uid has the same
+    name and concepts, created under its uid when that uid is free,
+    and otherwise created under a new ConceptGroup_N, so the study
+    never points at an unrelated group that happens to share a number.
+    """
+    uid_map: Dict[str, str] = {}
+    for group in groups:
+        uid = group.get("concept_group_uid")
+        if not uid:
+            continue
+        existing = _group_signature(cur, uid)
+        if existing is None:
+            _insert_concept_group(cur, uid, group)
+            uid_map[uid] = uid
+            continue
+        wanted = (
+            group.get("name"),
+            frozenset(c.get("concept_code") for c in group.get("concepts") or []),
+        )
+        if group.get("source") == "cdisc" or existing == wanted:
+            uid_map[uid] = uid
+            continue
+        new_uid = _next_group_uid(cur)
+        _insert_concept_group(cur, new_uid, group)
+        logger.info(
+            "Bundle import: concept group %s is a different group here; imported as %s",
+            uid,
+            new_uid,
+        )
+        uid_map[uid] = new_uid
+    return uid_map
+
+
+def _with_group_uids(
+    rows: List[Dict[str, Any]], uid_map: Dict[str, str]
+) -> List[Dict[str, Any]]:
+    """rows with concept_group_uid rewritten through uid_map."""
+    if not uid_map:
+        return rows
+    return [
+        {**row, _CONCEPT_GROUP_UID_COL: uid_map.get(row[_CONCEPT_GROUP_UID_COL])}
+        if row.get(_CONCEPT_GROUP_UID_COL) in uid_map
+        else row
+        for row in rows
+    ]
+
+
 def _export_soa_bundle(soa_id: int) -> Dict[str, Any]:
     conn = _connect()
     try:
@@ -198,6 +333,7 @@ def _export_soa_bundle(soa_id: int) -> Dict[str, Any]:
         }
         for table in _EXPORT_TABLES:
             bundle[table] = _export_table(cur, table, soa_id)
+        bundle["concept_groups"] = _export_concept_groups(cur, bundle)
         return bundle
     finally:
         conn.close()
@@ -375,9 +511,13 @@ def _import_soa_bundle(
     try:
         cur = conn.cursor()
         new_soa_id = _insert_soa_row(cur, soa_meta, soa_name)
+        # Bundles exported before concept groups were carried have no
+        # "concept_groups"; their references are imported unchanged.
+        group_uids = _import_concept_groups(cur, bundle.get("concept_groups") or [])
         id_maps: Dict[str, Dict[int, int]] = {}
         for table in _EXPORT_TABLES:
             rows = filtered.get(table, bundle.get(table) or [])
+            rows = _with_group_uids(rows, group_uids)
             id_maps[table] = _import_table(cur, table, rows, new_soa_id, id_maps)
         # Bundles exported before the uid fix can hold duplicates.
         dedupe_extension_attribute_uids(cur, new_soa_id)
