@@ -16,6 +16,35 @@ from ..db import _connect
 logger = logging.getLogger(__name__)
 
 
+# Study-level design fields stored on the ``soa`` row (one study
+# design per SoA): the intervention model (m0116) and the population's
+# planned sex and age (m0117). Freezes capture them, rollback restores
+# them and every write to them is audited.
+STUDY_DESIGN_COLUMNS = (
+    "intervention_model_code",
+    "intervention_model_decode",
+    "intervention_model_version",
+    "planned_sex",
+    "planned_age_min",
+    "planned_age_max",
+    "planned_age_unit_code",
+    "planned_age_unit_decode",
+    "planned_age_unit_version",
+    "planned_age_is_approximate",
+)
+
+
+def read_study_design(cur, soa_id: int) -> Optional[dict]:
+    """Return {column: value} for STUDY_DESIGN_COLUMNS, or None when
+    the SoA does not exist."""
+    cur.execute(
+        f"SELECT {', '.join(STUDY_DESIGN_COLUMNS)} FROM soa WHERE id=?",
+        (soa_id,),
+    )
+    row = cur.fetchone()
+    return dict(zip(STUDY_DESIGN_COLUMNS, row)) if row else None
+
+
 class DuplicateStudyIdError(ValueError):
     """Another study already uses this study_id."""
 

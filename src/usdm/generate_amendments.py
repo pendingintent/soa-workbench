@@ -103,7 +103,19 @@ def _geo_scope_obj(
 def build_usdm_amendments(soa_id: int) -> List[Dict[str, Any]]:
     """Build USDM StudyAmendment-Output objects for all amendments in a SOA."""
     conn = _connect()
-    cur = conn.cursor()
+    try:
+        out = _build_amendments(conn.cursor(), soa_id)
+        # Persist any embedded copy uids allocated while building.
+        conn.commit()
+        return out
+    finally:
+        # On an error the uncommitted allocations are rolled back
+        # and the write lock released, not held until garbage
+        # collection.
+        conn.close()
+
+
+def _build_amendments(cur: Any, soa_id: int) -> List[Dict[str, Any]]:
 
     cur.execute(
         "SELECT id,amendment_uid,name,number,summary,label,description "
@@ -112,7 +124,6 @@ def build_usdm_amendments(soa_id: int) -> List[Dict[str, Any]]:
     )
     amendment_rows = cur.fetchall()
     if not amendment_rows:
-        conn.close()
         return []
 
     amendment_uids = [r[1] for r in amendment_rows]
@@ -482,8 +493,6 @@ def build_usdm_amendments(soa_id: int) -> List[Dict[str, Any]]:
                 "instanceType": "StudyAmendment",
             }
         )
-    conn.commit()
-    conn.close()
     return out
 
 

@@ -458,24 +458,37 @@ def _next_uid_from_counter(
     hand out a UID that already exists.
     """
     cur.execute(
-        "SELECT next_n FROM uid_counter WHERE soa_id=? AND prefix=?",
+        "SELECT 1 FROM uid_counter WHERE soa_id=? AND prefix=?",
         (soa_id, prefix),
     )
-    row = cur.fetchone()
-    if row is None:
-        n = seed_fn() + 1
+    seed = None
+    if cur.fetchone() is None:
+        seed = seed_fn()
+        # Another connection may create the row first; either way the
+        # UPDATE below then draws from it.
         cur.execute(
-            "INSERT INTO uid_counter (soa_id, prefix, next_n) VALUES (?,?,?)",
-            (soa_id, prefix, n + 1),
+            "INSERT OR IGNORE INTO uid_counter (soa_id, prefix, next_n) VALUES (?,?,?)",
+            (soa_id, prefix, seed + 1),
         )
-        return f"{prefix}{n}"
-    n = row[0]
-    if resync:
-        n = max(n, seed_fn() + 1)
+    elif resync:
+        seed = seed_fn()
+    # Advance first, then read back. The UPDATE takes the write lock,
+    # and the SELECT runs in the same transaction, so no other
+    # connection can advance the counter in between and two
+    # connections never take the same number. Reading first, as a
+    # separate SELECT, could race: Python's sqlite3 runs a SELECT
+    # before the first write in autocommit. (No UPDATE-returning clause:
+    # it needs SQLite 3.35+, and the linked SQLite is not pinned.)
     cur.execute(
-        "UPDATE uid_counter SET next_n=? WHERE soa_id=? AND prefix=?",
-        (n + 1, soa_id, prefix),
+        "UPDATE uid_counter SET next_n = MAX(next_n, ?) + 1"
+        " WHERE soa_id=? AND prefix=?",
+        ((seed + 1) if seed is not None else 0, soa_id, prefix),
     )
+    cur.execute(
+        "SELECT next_n - 1 FROM uid_counter WHERE soa_id=? AND prefix=?",
+        (soa_id, prefix),
+    )
+    (n,) = cur.fetchone()
     return f"{prefix}{n}"
 
 
@@ -2242,6 +2255,38 @@ _EMBEDDED_COPY_ALLOCATORS: Dict[str, Callable[[Any, int], str]] = {
 }
 
 
+def _record_embedded_copy(
+    cur: Any,
+    soa_id: int,
+    owner_uid: str,
+    slot: str,
+    source_uid: str,
+    copy_uid: str,
+) -> Optional[str]:
+    """Record copy_uid for (owner_uid, slot, source_uid) and return the
+    uid now recorded for that key, or None if copy_uid is already held
+    by another key.
+
+    Another export may record the same key or claim the same uid
+    between our lookup and this insert. The insert then does nothing
+    and the uid that export recorded is returned, instead of a UNIQUE
+    error failing this export. A copy_uid drawn from the counter and
+    not used leaves a gap, which is fine: uids are never reused.
+    """
+    cur.execute(
+        "INSERT OR IGNORE INTO embedded_copy_uid"
+        " (soa_id, owner_uid, slot, source_uid, copy_uid) VALUES (?,?,?,?,?)",
+        (soa_id, owner_uid, slot, source_uid, copy_uid),
+    )
+    cur.execute(
+        "SELECT copy_uid FROM embedded_copy_uid"
+        " WHERE soa_id=? AND owner_uid=? AND slot=? AND source_uid=?",
+        (soa_id, owner_uid, slot, source_uid),
+    )
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
 def get_embedded_copy_uid(
     cur: Any,
     soa_id: int,
@@ -2271,26 +2316,29 @@ def get_embedded_copy_uid(
     row = cur.fetchone()
     if row:
         return row[0]
-    copy_uid = None
     if claim:
         cur.execute(
             "SELECT 1 FROM embedded_copy_uid WHERE soa_id=? AND copy_uid=?",
             (soa_id, source_uid),
         )
         if cur.fetchone() is None:
-            copy_uid = source_uid
-    if copy_uid is None:
-        prefix = source_uid.rsplit("_", 1)[0] + "_"
-        allocator = _EMBEDDED_COPY_ALLOCATORS.get(prefix)
-        if allocator is None:
-            raise ValueError(f"No uid allocator for embedded copy {source_uid!r}")
-        copy_uid = allocator(cur, soa_id)
-    cur.execute(
-        "INSERT INTO embedded_copy_uid"
-        " (soa_id, owner_uid, slot, source_uid, copy_uid) VALUES (?,?,?,?,?)",
-        (soa_id, owner_uid, slot, source_uid, copy_uid),
+            recorded = _record_embedded_copy(
+                cur, soa_id, owner_uid, slot, source_uid, source_uid
+            )
+            if recorded:
+                return recorded
+    prefix = source_uid.rsplit("_", 1)[0] + "_"
+    allocator = _EMBEDDED_COPY_ALLOCATORS.get(prefix)
+    if allocator is None:
+        raise ValueError(f"No uid allocator for embedded copy {source_uid!r}")
+    recorded = _record_embedded_copy(
+        cur, soa_id, owner_uid, slot, source_uid, allocator(cur, soa_id)
     )
-    return copy_uid
+    if recorded is None:
+        raise sqlite3.IntegrityError(
+            f"Could not record an embedded copy of {source_uid} under {owner_uid}"
+        )
+    return recorded
 
 
 # embedded_copy_uid slot for the AliasCode wrapping a GeographicScope's
@@ -2317,13 +2365,19 @@ def get_location_alias_code_uid(
     row = cur.fetchone()
     if row:
         return row[0]
-    alias_uid = get_next_alias_code_uid(cur, soa_id)
-    cur.execute(
-        "INSERT INTO embedded_copy_uid"
-        " (soa_id, owner_uid, slot, source_uid, copy_uid) VALUES (?,?,?,?,?)",
-        (soa_id, scope_uid, LOCATION_ALIAS_SLOT, location_code_uid, alias_uid),
+    recorded = _record_embedded_copy(
+        cur,
+        soa_id,
+        scope_uid,
+        LOCATION_ALIAS_SLOT,
+        location_code_uid,
+        get_next_alias_code_uid(cur, soa_id),
     )
-    return alias_uid
+    if recorded is None:
+        raise sqlite3.IntegrityError(
+            f"Could not record the location AliasCode of {scope_uid}"
+        )
+    return recorded
 
 
 def embed_with_owned_ids(

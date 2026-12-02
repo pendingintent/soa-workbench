@@ -1,5 +1,6 @@
 """_freeze_helpers: capture (split from _freeze_helpers.py)."""
 
+from ...services.studies import read_study_design
 from ._shared import (
     _table_has_columns,
 )
@@ -421,3 +422,10 @@ def _capture_eligibility_criteria(cur, soa_id: int) -> list:
         (soa_id,),
     )
     return [dict(zip(_ELIGIBILITY_COLUMNS, row)) for row in cur.fetchall()]
+
+
+def _capture_study_design(cur, soa_id: int) -> dict:
+    """Study-level design fields on the soa row (STUDY_DESIGN_COLUMNS),
+    with soa_id so freeze diffs can key the single record."""
+    design = read_study_design(cur, soa_id) or {}
+    return {"soa_id": soa_id, **design}

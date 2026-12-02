@@ -29,7 +29,19 @@ def build_usdm_elements(soa_id: int) -> List[Dict[str, Any]]:
 
     """
     conn = _connect()
-    cur = conn.cursor()
+    try:
+        out = _build_elements(conn.cursor(), soa_id)
+        # Persist any embedded copy uids allocated while building.
+        conn.commit()
+        return out
+    finally:
+        # On an error the uncommitted allocations are rolled back
+        # and the write lock released, not held until garbage
+        # collection.
+        conn.close()
+
+
+def _build_elements(cur: Any, soa_id: int) -> List[Dict[str, Any]]:
     cur.execute(
         "SELECT id,name,label,description,element_id,testrl,teenrl"
         " FROM element WHERE soa_id=? ORDER BY order_index",
@@ -90,9 +102,6 @@ def build_usdm_elements(soa_id: int) -> List[Dict[str, Any]]:
             "instanceType": "StudyElement",
         }
         out.append(element)
-    # Persist any embedded copy uids allocated above.
-    conn.commit()
-    conn.close()
     return out
 
 
