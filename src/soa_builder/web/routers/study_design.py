@@ -100,9 +100,17 @@ def _sdtm_terms(codelist_code: str) -> tuple[dict[str, str], str]:
     return terms, version
 
 
-def _term_options(terms: dict[str, str]) -> list[dict[str, str]]:
+def _term_options(
+    terms: dict[str, str], stored: Optional[List[dict]] = None
+) -> list[dict[str, str]]:
+    """Codelist terms as options, plus any stored term the loaded
+    codelist lacks (CDISC Library unreachable, or a retired term), so
+    the form can show and post back what is stored."""
+    options = dict(terms)
+    for term in stored or []:
+        options.setdefault(term["code"], term.get("decode") or "")
     return sorted(
-        ({"code": code, "decode": decode} for code, decode in terms.items()),
+        ({"code": code, "decode": decode} for code, decode in options.items()),
         key=lambda t: t["decode"],
     )
 
@@ -152,8 +160,13 @@ def _write_intervention_model(soa_id: int, values: tuple) -> None:
 
 
 def set_intervention_model(soa_id: int, code: str) -> dict:
-    terms, version = _sdtm_terms(INTERVENTION_MODEL_CODELIST)
     code = (code or "").strip()
+    stored = get_intervention_model(soa_id)
+    if stored and code == stored["code"]:
+        # Unchanged: keep the stored term without the codelist, so a
+        # save still works while the CDISC Library is unreachable.
+        return stored
+    terms, version = _sdtm_terms(INTERVENTION_MODEL_CODELIST)
     if code not in terms:
         raise HTTPException(
             400,
@@ -185,13 +198,14 @@ def api_clear_intervention_model(soa_id: int):
 
 def _model_partial(request: Request, soa_id: int, error: str = ""):
     terms, _ = _sdtm_terms(INTERVENTION_MODEL_CODELIST)
+    model = get_intervention_model(soa_id)
     return templates.TemplateResponse(
         request,
         "_intervention_model_partial.html",
         {
             "soa_id": soa_id,
-            "model": get_intervention_model(soa_id),
-            "options": _term_options(terms),
+            "model": model,
+            "options": _term_options(terms, [model] if model else []),
             "codelist": INTERVENTION_MODEL_CODELIST,
             "error": error,
         },
@@ -482,8 +496,16 @@ def set_planned_sex(soa_id: int, codes: List[str]) -> list:
         raise HTTPException(400, "Choose one or two planned sex terms")
     if len(set(codes)) != len(codes):
         raise HTTPException(400, "Each planned sex term can be chosen once")
-    terms, version = _sdtm_terms(PLANNED_SEX_CODELIST)
-    unknown = [c for c in codes if c not in terms]
+    # Terms already stored are kept as stored; only new ones need the
+    # codelist, so a save still works while the CDISC Library is
+    # unreachable.
+    stored = {s["code"]: s for s in get_population(soa_id)["planned_sex"]}
+    new_codes = [c for c in codes if c not in stored]
+    terms: dict[str, str] = {}
+    version = ""
+    if new_codes:
+        terms, version = _sdtm_terms(PLANNED_SEX_CODELIST)
+    unknown = [c for c in new_codes if c not in terms]
     if unknown:
         raise HTTPException(
             400,
@@ -491,7 +513,10 @@ def set_planned_sex(soa_id: int, codes: List[str]) -> list:
             f" {PLANNED_SEX_CODELIST}",
         )
     planned_sex = [
-        {"code": c, "decode": terms[c], "code_system_version": version} for c in codes
+        stored[c]
+        if c in stored
+        else {"code": c, "decode": terms[c], "code_system_version": version}
+        for c in codes
     ]
     _update_soa(soa_id, {"planned_sex": json.dumps(planned_sex)})
     return planned_sex
@@ -581,7 +606,7 @@ def _population_partial(request: Request, soa_id: int, error: str = ""):
             "soa_id": soa_id,
             "planned_sex_codes": [s["code"] for s in population["planned_sex"]],
             "planned_age": population["planned_age"] or {},
-            "sex_options": _term_options(sex_terms),
+            "sex_options": _term_options(sex_terms, population["planned_sex"]),
             "unit_options": _term_options(unit_terms),
             "error": error,
         },

@@ -566,6 +566,43 @@ def _instance_uid_seed(cur: Any, soa_id: int) -> int:
     return _max_numeric_suffix(cur.fetchall(), INSTANCE_UID_PREFIX)
 
 
+ELEMENT_UID_PREFIX = "StudyElement_"
+
+
+def _element_uid_seed(cur: Any, soa_id: int) -> int:
+    cur.execute(
+        "SELECT element_id FROM element WHERE soa_id=?"
+        " AND element_id LIKE 'StudyElement_%'",
+        (soa_id,),
+    )
+    return _max_numeric_suffix(cur.fetchall(), ELEMENT_UID_PREFIX)
+
+
+def get_next_element_uid(cur: Any, soa_id: int) -> str:
+    """Next unique StudyElement_N, never reusing a freed N.
+
+    Rollback re-points element children by this uid, so a deleted
+    element's uid must never go to a new element.
+    """
+    return _next_uid_from_counter(
+        cur,
+        soa_id,
+        ELEMENT_UID_PREFIX,
+        lambda: _element_uid_seed(cur, soa_id),
+        resync=True,
+    )
+
+
+def reserve_element_uid_floor(cur: Any, soa_id: int, uids) -> None:
+    reserve_uid_floor(
+        cur,
+        soa_id,
+        ELEMENT_UID_PREFIX,
+        uids,
+        lambda: _element_uid_seed(cur, soa_id),
+    )
+
+
 TIMELINE_UID_PREFIX = "ScheduleTimeline_"
 DECISION_UID_PREFIX = "ScheduledDecisionInstance_"
 

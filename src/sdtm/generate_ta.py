@@ -75,7 +75,9 @@ def _sub_timeline_epochs(cur: sqlite3.Cursor, soa_id: int) -> set[str]:
     on_main: set[str] = set()
     for epoch_uid, timeline in cur.fetchall():
         with_instances.add(epoch_uid)
-        if timeline == timeline_uid:
+        # member_of_timeline is optional; an instance with none set is
+        # not on a sub-timeline, so it counts as on the main path.
+        if not (timeline or "").strip() or timeline == timeline_uid:
             on_main.add(epoch_uid)
     return with_instances - on_main
 

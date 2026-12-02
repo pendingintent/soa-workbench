@@ -15,6 +15,7 @@ from ...utils import (
     get_next_concept_uid as _get_next_concept_uid,
     reserve_encounter_uid_floor,
     reserve_decision_uid_floor,
+    reserve_element_uid_floor,
     reserve_instance_uid_floor,
     reserve_timeline_uid_floor,
     table_has_columns as _table_has_columns,

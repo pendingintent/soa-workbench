@@ -357,3 +357,31 @@ def test_planned_duration_ui_rejects_non_finite_value(raw):
     )["plannedDuration"]
     assert duration["quantity"]["value"] == 85.0
     assert client.get(f"/soa/{soa_id}/usdm_json/full").status_code == 200
+
+
+def test_ui_intervention_model_kept_when_ct_is_unavailable(monkeypatch):
+    """The select must still show the stored model when the codelist
+    cannot be loaded, and saving it back must not erase it."""
+    soa_id = _new_soa("Model without CT")
+    client.put(f"/soa/{soa_id}/intervention_model", json={"code": "C82639"})
+    monkeypatch.setattr(utils, "get_sdtm_ct_rows", lambda *a, **k: {})
+
+    page = client.get(f"/ui/soa/{soa_id}/intervention_model")
+    assert 'value="C82639" selected' in page.text
+
+    resp = client.post(f"/ui/soa/{soa_id}/intervention_model", data={"code": "C82639"})
+    assert resp.status_code == 200
+    model = client.get(f"/soa/{soa_id}/intervention_model").json()
+    assert model["code"] == "C82639"
+    assert model["decode"] == "PARALLEL"
+
+
+def test_ui_intervention_model_change_still_needs_ct(monkeypatch):
+    soa_id = _new_soa("Model change without CT")
+    client.put(f"/soa/{soa_id}/intervention_model", json={"code": "C82639"})
+    monkeypatch.setattr(utils, "get_sdtm_ct_rows", lambda *a, **k: {})
+
+    resp = client.post(f"/ui/soa/{soa_id}/intervention_model", data={"code": "C82637"})
+
+    assert "not in the intervention model codelist" in resp.text
+    assert client.get(f"/soa/{soa_id}/intervention_model").json()["code"] == "C82639"

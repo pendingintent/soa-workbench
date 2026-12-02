@@ -12,6 +12,7 @@ from ._shared import (
     _table_has_columns,
     datetime,
     reserve_decision_uid_floor,
+    reserve_element_uid_floor,
     reserve_encounter_uid_floor,
     reserve_instance_uid_floor,
     reserve_timeline_uid_floor,
@@ -326,6 +327,14 @@ def _rollback_freeze(soa_id: int, freeze_id: int) -> dict:
     # row's immutable uid to re-point them after elements are restored.
     cur.execute("SELECT id, element_id FROM element WHERE soa_id=?", (soa_id,))
     live_element_uid = {r[0]: r[1] for r in cur.fetchall()}
+    # Keep the counter past live and restored uids, so an element the
+    # rollback drops never has its uid (and so its children) reissued.
+    reserve_element_uid_floor(
+        cur,
+        soa_id,
+        [u for u in live_element_uid.values() if u]
+        + [e.get("element_id") for e in (elements or []) if e.get("element_id")],
+    )
     cur.execute("DELETE FROM element WHERE soa_id=?", (soa_id,))
     for ca in snap_code_assocs:
         stored_code = ca.get("code")
