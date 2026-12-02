@@ -133,6 +133,34 @@ def _planned_duration(timeline_uid: str, cols: Dict[str, Any]):
     }
 
 
+def _unique_exits(
+    exits: List[Dict[str, Any]],
+    instances: List[Dict[str, Any]],
+    timeline_uid: str,
+    used: set,
+) -> List[Dict[str, Any]]:
+    """Rename any exit whose id an earlier timeline already used, and
+    point this timeline's instances at the new id. The new id is
+    `<exit id>_<timeline uid>`, so it is the same on every export."""
+    renamed: Dict[str, str] = {}
+    for exit_ in exits:
+        old_id = exit_["id"]
+        if old_id in used:
+            new_id = f"{old_id}_{timeline_uid}"
+            suffix = 2
+            while new_id in used:
+                new_id = f"{old_id}_{timeline_uid}_{suffix}"
+                suffix += 1
+            exit_["id"] = new_id
+            renamed[old_id] = new_id
+        used.add(exit_["id"])
+    for instance in instances:
+        ref = instance.get("timelineExitId")
+        if ref in renamed:
+            instance["timelineExitId"] = renamed[ref]
+    return exits
+
+
 def build_usdm_schedule_timelines(soa_id: int) -> List[Dict[str, Any]]:
     """
     Build USDM scheduleTimelines
@@ -227,6 +255,10 @@ def build_usdm_schedule_timelines(soa_id: int) -> List[Dict[str, Any]]:
     conn.close()
     durations = _planned_durations(soa_id)
     out: List[Dict[str, Any]] = []
+    # Exit ids are free text, so two timelines can name the same exit.
+    # Ids must be unique in the document, so a later timeline's copy is
+    # renamed (and its instances' references with it).
+    used_exit_ids: set = set()
 
     for i, r in enumerate(rows):
         (
@@ -252,6 +284,12 @@ def build_usdm_schedule_timelines(soa_id: int) -> List[Dict[str, Any]]:
         instances = generate_study_instances(
             soa_id, schedule_timeline_uid
         ) + generate_decision_instances(soa_id, schedule_timeline_uid)
+        exits = _unique_exits(
+            _timeline_exits(exitId, instances),
+            instances,
+            schedule_timeline_uid,
+            used_exit_ids,
+        )
         scheduleTimeline = {
             "id": schedule_timeline_uid,
             "extensionAttributes": [],
@@ -263,7 +301,7 @@ def build_usdm_schedule_timelines(soa_id: int) -> List[Dict[str, Any]]:
             "entryId": entryId
             or _first_instance_uid(soa_id, schedule_timeline_uid)
             or "",
-            "exits": _timeline_exits(exitId, instances),
+            "exits": exits,
             "timings": generate_study_timings(soa_id, schedule_timeline_uid),
             "instances": instances,
             "plannedDuration": _planned_duration(

@@ -95,3 +95,23 @@ def test_every_instance_exit_resolves_to_a_timeline_exit():
     }
     assert referenced == {"ScheduleTimelineExit_7"}
     assert referenced <= exit_ids
+
+
+def test_exit_ids_stay_unique_across_timelines():
+    """Exit ids are free text. Two timelines naming the same exit must
+    not put the same id twice in one USDM document, and each instance
+    must still point at an exit of its own timeline."""
+    soa_id = _new_soa("Exit id shared by two timelines")
+    main = _timeline(soa_id, "Main", True, exit_id="ScheduleTimelineExit_1")
+    sub = _timeline(soa_id, "Sub", False, exit_id="ScheduleTimelineExit_1")
+    _instance(soa_id, "Day 1", main, exit_id="ScheduleTimelineExit_1")
+    _instance(soa_id, "Early stop", sub, exit_id="ScheduleTimelineExit_1")
+
+    timelines = build_usdm_schedule_timelines(soa_id)
+
+    exit_ids = [e["id"] for tl in timelines for e in tl["exits"]]
+    assert len(exit_ids) == len(set(exit_ids)) == 2
+    for tl in timelines:
+        own = {e["id"] for e in tl["exits"]}
+        refs = {i["timelineExitId"] for i in tl["instances"] if i.get("timelineExitId")}
+        assert refs <= own, tl["id"]

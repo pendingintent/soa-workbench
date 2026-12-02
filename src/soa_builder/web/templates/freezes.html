@@ -60,7 +60,7 @@
       <a href="/soa/{{ soa_id }}/freeze/{{ f.id }}" target="_blank" class="am-btn am-btn-slate am-btn-sm">JSON</a>
     </td>
     <td>
-      <form method="post" action="/ui/soa/{{ soa_id }}/freeze/{{ f.id }}/delete" onsubmit="return confirm('Delete frozen version {{ f.version_label }}? This cannot be undone.');" class="fz-inline-form">
+      <form method="post" action="/ui/soa/{{ soa_id }}/freeze/{{ f.id }}/delete" data-confirm="Delete frozen version {{ f.version_label }}? This cannot be undone." onsubmit="return confirm(this.dataset.confirm);" class="fz-inline-form">
         <button type="submit" class="am-btn am-btn-danger am-btn-sm">Delete</button>
       </form>
     </td>

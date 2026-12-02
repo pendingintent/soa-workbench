@@ -352,6 +352,52 @@ def create_organization(soa_id: int, body: dict):
     return {"id": org_id, "organization_uid": org_uid, "name": name}
 
 
+def _org_references(cur, soa_id: int, org_uid: str) -> list[str]:
+    """What in this study still refers to org_uid: identifiers scoped
+    to it, roles that list it, and people who belong to it."""
+    found = []
+    cur.execute(
+        "SELECT text FROM study_identifier WHERE soa_id=? AND scope_org_uid=?",
+        (soa_id, org_uid),
+    )
+    texts = [r[0] for r in cur.fetchall()]
+    if texts:
+        found.append("identifier " + ", ".join(texts))
+    cur.execute("SELECT name, organization_ids FROM role WHERE soa_id=?", (soa_id,))
+    roles = []
+    for name, ids in cur.fetchall():
+        try:
+            listed = json.loads(ids) if ids else []
+        except MALFORMED_JSON_ERRORS:
+            listed = []
+        if org_uid in (listed or []):
+            roles.append(name)
+    if roles:
+        found.append("role " + ", ".join(roles))
+    cur.execute(
+        "SELECT name FROM person WHERE soa_id=? AND organization_uid=?",
+        (soa_id, org_uid),
+    )
+    people = [r[0] for r in cur.fetchall()]
+    if people:
+        found.append("person " + ", ".join(people))
+    return found
+
+
+def _refuse_if_referenced(cur, conn, soa_id: int, org_uid: str, name: str) -> None:
+    """409 when the organization is still used; deleting it would leave
+    those rows pointing at nothing (and USDM ids that resolve to
+    nothing)."""
+    found = _org_references(cur, soa_id, org_uid)
+    if found:
+        conn.close()
+        raise HTTPException(
+            409,
+            f"{name} is still used by: {'; '.join(found)}."
+            " Change or remove those first.",
+        )
+
+
 @router.delete(
     "/organizations/{org_id}",
     status_code=200,
@@ -374,6 +420,7 @@ def delete_organization(soa_id: int, org_id: int):
         raise HTTPException(404, "Organization not found")
     (oid, org_uid, name, type_code_uid, country_code_uid) = row
     before = {"organization_uid": org_uid, "name": name}
+    _refuse_if_referenced(cur, conn, soa_id, org_uid, name)
 
     _delete_code(cur, soa_id, type_code_uid)
     _delete_code(cur, soa_id, country_code_uid)
@@ -557,6 +604,11 @@ def ui_organizations_delete(
         raise HTTPException(404, "Organization not found")
     (oid, org_uid, name, type_code_uid, country_code_uid) = row
     before = {"organization_uid": org_uid, "name": name}
+    try:
+        _refuse_if_referenced(cur, conn, soa_id, org_uid, name)
+    except HTTPException as exc:
+        # 422: the partial's before-swap hook only swaps that status in.
+        return _partial_response(request, soa_id, error=exc.detail, status_code=422)
 
     _delete_code(cur, soa_id, type_code_uid)
     _delete_code(cur, soa_id, country_code_uid)

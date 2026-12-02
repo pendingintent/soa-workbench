@@ -1,6 +1,6 @@
 """Generate the SDTM Trial Elements (TE) domain from the SOA workbench DB."""
 
-from sdtm._common import first_text, sponsor_study_id
+from sdtm._common import element_codes, first_text, sponsor_study_id
 from soa_builder.web.db import _connect
 
 
@@ -9,7 +9,8 @@ def build_sdtm_te(soa_id: int) -> list[dict]:
 
     Mapping follows the CDISC USDM v4.0 to SDTMIG v3.4 mapping file:
       STUDYID = sponsor StudyIdentifier/@text (see sponsor_study_id)
-      ETCD    = StudyElement/@label (falls back to @name)
+      ETCD    = StudyElement/@label (falls back to @name), at most
+                8 characters and unique (see element_codes)
       ELEMENT = StudyElement/@description (falls back to @label, @name)
       TESTRL  = StudyElement/@transitionStartRule/TransitionRule/@text
       TEENRL  = StudyElement/@transitionEndRule/TransitionRule/@text
@@ -22,7 +23,8 @@ def build_sdtm_te(soa_id: int) -> list[dict]:
     # Rule UIDs repeat across studies, so the joins match on soa_id.
     cur.execute(
         """
-        SELECT el.name,
+        SELECT el.id,
+               el.name,
                el.label,
                el.description,
                tr_start.text AS testrl_text,
@@ -40,17 +42,18 @@ def build_sdtm_te(soa_id: int) -> list[dict]:
         (soa_id,),
     )
     rows = cur.fetchall()
+    etcd = element_codes(cur, soa_id)
     conn.close()
 
     return [
         {
             "STUDYID": study_id,
             "DOMAIN": "TE",
-            "ETCD": first_text(el_label, el_name),
+            "ETCD": etcd[el_id],
             "ELEMENT": first_text(el_desc, el_label, el_name),
             "TESTRL": testrl or "",
             "TEENRL": teenrl or "",
             "TEDUR": "",
         }
-        for el_name, el_label, el_desc, testrl, teenrl in rows
+        for el_id, el_name, el_label, el_desc, testrl, teenrl in rows
     ]

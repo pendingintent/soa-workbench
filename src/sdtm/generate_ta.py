@@ -2,7 +2,13 @@
 
 import sqlite3
 
-from sdtm._common import first_text, main_timeline_uid, sponsor_study_id
+from sdtm._common import (
+    arm_codes,
+    element_codes,
+    first_text,
+    main_timeline_uid,
+    sponsor_study_id,
+)
 from soa_builder.web.db import _connect
 
 
@@ -110,11 +116,12 @@ def build_sdtm_ta(soa_id: int) -> list[dict]:
 
     Mapping follows the CDISC USDM v4.0 to SDTMIG v3.4 mapping file:
       STUDYID  = sponsor StudyIdentifier/@text (see sponsor_study_id)
-      ARMCD    = StudyArm/@label (falls back to @name)
+      ARMCD    = StudyArm/@label (falls back to @name), at most 20
+                 characters and unique (see arm_codes)
       ARM      = StudyArm/@description (falls back to @label, @name)
       TAETORD  = order within arm, following the StudyEpoch next chain
                  (epoch.order_index) then the cell order
-      ETCD     = StudyElement/@label (falls back to @name)
+      ETCD     = StudyElement/@label (falls back to @name), as in TE
       ELEMENT  = StudyElement/@description (falls back to @label, @name)
       TABRANCH = blank (no USDM v4.0 mapping)
       TATRANS  = ConditionAssignment/@condition of a main-timeline
@@ -141,7 +148,8 @@ def build_sdtm_ta(soa_id: int) -> list[dict]:
         SELECT sc.arm_uid,
                a.name, a.label, a.description,
                sc.epoch_uid,
-               el.name, el.label, el.description
+               el.name, el.label, el.description,
+               el.id
         FROM study_cell sc
         JOIN arm     a  ON a.arm_uid    = sc.arm_uid    AND a.soa_id  = sc.soa_id
         JOIN epoch   e  ON e.epoch_uid  = sc.epoch_uid  AND e.soa_id  = sc.soa_id
@@ -152,6 +160,8 @@ def build_sdtm_ta(soa_id: int) -> list[dict]:
         (soa_id,),
     )
     rows = [row for row in cur.fetchall() if row[4] not in off_path]
+    etcd = element_codes(cur, soa_id)
+    armcd = arm_codes(cur, soa_id)
     conn.close()
 
     arm_epochs: dict[str, list[str]] = {}
@@ -173,6 +183,7 @@ def build_sdtm_ta(soa_id: int) -> list[dict]:
             el_name,
             el_label,
             el_desc,
+            el_id,
         ) = row
         arm_seq[arm_uid] = arm_seq.get(arm_uid, 0) + 1
         # A transition leaves the epoch after its last element.
@@ -189,10 +200,10 @@ def build_sdtm_ta(soa_id: int) -> list[dict]:
             {
                 "STUDYID": study_id,
                 "DOMAIN": "TA",
-                "ARMCD": first_text(arm_label, arm_name),
+                "ARMCD": armcd[arm_uid],
                 "ARM": first_text(arm_desc, arm_label, arm_name),
                 "TAETORD": arm_seq[arm_uid],
-                "ETCD": first_text(el_label, el_name),
+                "ETCD": etcd[el_id],
                 "ELEMENT": first_text(el_desc, el_label, el_name),
                 "TABRANCH": "",
                 "TATRANS": tatrans,

@@ -289,8 +289,9 @@ def test_te_etcd_from_label_element_from_description():
 
     assert rows["Screening"]["ETCD"] == "SCRN"
     assert rows["Drug A"]["ETCD"] == "DRUGA"
-    # Blank label falls back to the element name.
-    assert rows["Follow-up"]["ETCD"] == "FU_ELEMENT"
+    # Blank label falls back to the element name, cut to the SDTMIG
+    # limit of 8 characters.
+    assert rows["Follow-up"]["ETCD"] == "FU_ELEME"
 
 
 def test_te_studyid_is_sponsor_identifier():
@@ -491,3 +492,55 @@ def test_ta_keeps_epochs_whose_instances_have_no_timeline():
         conn.close()
 
     assert len(build_sdtm_ta(soa_id)) == 8
+
+
+def _set_labels(table: str, key: str, labels: dict) -> None:
+    conn = _connect()
+    try:
+        for uid, label in labels.items():
+            conn.execute(f"UPDATE {table} SET label=? WHERE {key}=?", (label, uid))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_etcd_is_unique_and_at_most_8_chars_and_ta_matches_te():
+    soa_id = _seeded_soa("SDTM ETCD unique")
+    conn = _connect()
+    try:
+        conn.execute(
+            "UPDATE element SET label='Treatment period' WHERE soa_id=?", (soa_id,)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    te = build_sdtm_te(soa_id)
+    codes = [r["ETCD"] for r in te]
+
+    assert len(set(codes)) == len(codes)
+    assert all(len(c) <= 8 for c in codes)
+    assert {r["ETCD"] for r in build_sdtm_ta(soa_id)} <= set(codes)
+
+
+def test_armcd_is_unique_and_at_most_20_chars_in_ta():
+    soa_id = _seeded_soa("SDTM ARMCD unique")
+    conn = _connect()
+    try:
+        conn.execute(
+            "UPDATE arm SET label='Investigational product arm' WHERE soa_id=?",
+            (soa_id,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    rows = build_sdtm_ta(soa_id)
+    by_arm = {}
+    for r in rows:
+        by_arm.setdefault(r["ARM"], set()).add(r["ARMCD"])
+
+    armcds = [next(iter(c)) for c in by_arm.values()]
+    assert all(len(c) == 1 for c in by_arm.values())
+    assert len(set(armcds)) == len(armcds) == 2
+    assert all(len(c) <= 20 for c in armcds)

@@ -452,3 +452,58 @@ def test_ui_delete_study_identifier_returns_html():
     assert resp.status_code == 200
     assert "study-identifiers-section" in resp.text
     assert client.get(f"/soa/{soa_id}/study-identifiers").json() == []
+
+
+# ---------------------------------------------------------------------------
+# Deleting a referenced organization
+
+
+def _org_id(soa_id: int, org_uid: str) -> int:
+    orgs = client.get(f"/soa/{soa_id}/organizations").json()
+    return next(o["id"] for o in orgs if o["organization_uid"] == org_uid)
+
+
+def test_delete_org_scoping_an_identifier_is_refused():
+    soa_id = _new_soa("SI delete scoped org")
+    org = _new_org(soa_id, "Trial Registry")
+    assert _create(soa_id, "NCT01", org).status_code == 201
+
+    resp = client.delete(f"/soa/{soa_id}/organizations/{_org_id(soa_id, org)}")
+
+    assert resp.status_code == 409
+    assert "identifier" in resp.json()["detail"]
+    assert org in {
+        o["organization_uid"] for o in client.get(f"/soa/{soa_id}/organizations").json()
+    }
+
+
+def test_delete_sponsor_org_is_refused_while_the_role_uses_it():
+    soa_id = _new_soa("SI delete sponsor org")
+    org = _new_org(soa_id, "Sponsor Inc.", _SPONSOR)
+
+    resp = client.delete(f"/soa/{soa_id}/organizations/{_org_id(soa_id, org)}")
+
+    assert resp.status_code == 409
+    assert "role" in resp.json()["detail"]
+
+
+def test_ui_delete_referenced_org_shows_the_reason():
+    soa_id = _new_soa("SI UI delete scoped org")
+    org = _new_org(soa_id, "Trial Registry")
+    _create(soa_id, "NCT02", org)
+
+    resp = client.post(f"/ui/soa/{soa_id}/organizations/{_org_id(soa_id, org)}/delete")
+
+    assert resp.status_code == 422
+    assert "still used" in resp.text
+    assert len(client.get(f"/soa/{soa_id}/organizations").json()) == 1
+
+
+def test_delete_unreferenced_org_still_works():
+    soa_id = _new_soa("SI delete free org")
+    org = _new_org(soa_id, "Unused Org")
+
+    resp = client.delete(f"/soa/{soa_id}/organizations/{_org_id(soa_id, org)}")
+
+    assert resp.status_code == 200
+    assert client.get(f"/soa/{soa_id}/organizations").json() == []
