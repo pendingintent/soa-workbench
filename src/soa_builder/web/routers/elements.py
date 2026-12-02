@@ -12,8 +12,10 @@ from fastapi.templating import Jinja2Templates
 from ..audit import _record_element_audit
 from ..db import _connect
 from ..utils import (
-    soa_exists,
+    get_next_element_uid,
     get_study_transition_rules,
+    reserve_element_uid_floor,
+    soa_exists,
 )
 from ..schemas import ElementCreate, ElementUpdate
 
@@ -171,27 +173,8 @@ def add_element(soa_id: int, payload: ElementCreate):
     )
     next_ord = (cur.fetchone() or [0])[0] + 1
 
-    # Create element_uid and incremenet order_index
-    cur.execute(
-        "SELECT element_id FROM element WHERE soa_id=? AND element_id LIKE 'StudyElement_%'",
-        (soa_id,),
-    )
-
-    existing_uids = [r[0] for r in cur.fetchall() if r[0]]
-    used_nums = set()
-    for uid in existing_uids:
-        if uid.startswith("StudyElement_"):
-            tail = uid[len("StudyElement_") :]
-            if tail.isdigit():
-                used_nums.add(int(tail))
-            else:
-                logger.warning(
-                    "Invalid element_id format encountered (ignored): %s", uid
-                )
-
-    # Always pick MAX(existing) + 1, do not fill gaps
-    next_n = (max(used_nums) if used_nums else 0) + 1
-    new_uid = f"StudyElement_{next_n}"
+    # From the durable counter: a deleted element's uid is never reused
+    new_uid = get_next_element_uid(cur, soa_id)
 
     cur.execute(
         """
@@ -405,6 +388,8 @@ def delete_element(soa_id: int, element_id: int):
         "name": row[2],
         "label": row[3],
     }
+    # Keep the counter past this uid so it is never reissued.
+    reserve_element_uid_floor(cur, soa_id, [row[1]] if row[1] else [])
     cur.execute(
         "DELETE FROM element_intervention WHERE soa_id=? AND element_id=?",
         (soa_id, element_id),

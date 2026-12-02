@@ -15,6 +15,7 @@ from ..utils import (
     get_epoch_uid,
     get_next_decision_instance_uid,
     get_schedule_timeline,
+    get_scheduled_activity_instance,
     read_form_fields,
     redirect_url_from_referer as _redirect_url,
     _nz as _nz,
@@ -70,6 +71,9 @@ def ui_list_decision_instances(request: Request, soa_id: int):
     decision_instances = list_decision_instances(soa_id)
     schedule_timelines_options = get_schedule_timeline(soa_id)
     epoch_options = get_epoch_uid(soa_id)
+    # The row's default-condition select needs these, or saving a row
+    # posts a blank and clears its default condition.
+    instance_options = get_scheduled_activity_instance(soa_id)
 
     conn = _connect()
     cur = conn.cursor()
@@ -90,6 +94,7 @@ def ui_list_decision_instances(request: Request, soa_id: int):
             "decision_instances": decision_instances,
             "schedule_timelines_options": schedule_timelines_options,
             "epoch_options": epoch_options,
+            "instance_options": instance_options,
             "study_id": study_id,
             "study_label": study_label,
             "study_description": study_description,

@@ -231,3 +231,27 @@ def test_import_does_not_revive_a_deleted_groups_uid():
     assert new_uid != uid
     assert _concepts(new_uid) == ["C51948"]
     assert _query("SELECT 1 FROM concept_group WHERE concept_group_uid=?", (uid,)) == []
+
+
+def test_fresh_uid_for_an_imported_group_skips_referenced_uids():
+    """When the bundled uid is refused because study rows here still
+    use it, the replacement uid must not be that same number again."""
+    ((top,),) = _query(
+        "SELECT COALESCE(MAX(CAST(SUBSTR(concept_group_uid, 14) AS INTEGER)), 0)"
+        " FROM concept_group WHERE concept_group_uid LIKE 'ConceptGroup_%'"
+    )
+    uid = f"ConceptGroup_{top + 1}"
+    # A bundle from another workbench whose own group has that number.
+    _group(uid, _unique_name("Foreign group"), ["C51948"])
+    bundle = soa_bundle._export_soa_bundle(_study_using(uid))
+    _exec("DELETE FROM concept_group_concept WHERE concept_group_uid=?", (uid,))
+    _exec("DELETE FROM concept_group WHERE concept_group_uid=?", (uid,))
+    # Here, a study still refers to a deleted group with that number.
+    _exec("DELETE FROM biomedical_concept_surrogate WHERE concept_group_uid=?", (uid,))
+    _study_using(uid)
+
+    new_soa = soa_bundle._import_soa_bundle(bundle)["soa_id"]
+
+    new_uid = _imported_group_uid(new_soa)
+    assert new_uid != uid
+    assert _concepts(new_uid) == ["C51948"]

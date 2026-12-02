@@ -526,3 +526,16 @@ def test_changing_category_still_needs_the_codelist(monkeypatch):
     assert resp.status_code == 400
     (row,) = client.get(f"/soa/{soa_id}/eligibility_criteria").json()
     assert row["category_code"] == "C25532"
+
+
+def test_delete_confirm_does_not_put_the_identifier_in_script():
+    """HTML escaping does not protect a JS string inside an event
+    attribute: the browser decodes &#39; back to a quote first."""
+    soa_id = _new_soa("Elig confirm injection")
+    _create(soa_id, identifier="x');alert(1);('")
+
+    page = client.get(f"/ui/soa/{soa_id}/eligibility_criteria").text
+
+    assert "alert(1)" not in "".join(
+        line for line in page.splitlines() if "onsubmit=" in line
+    )

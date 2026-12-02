@@ -91,7 +91,8 @@
     </form>
     <td>
       <form method="post" action="/ui/soa/{{ soa_id }}/eligibility_criteria/{{ c.id }}/delete"
-            onsubmit="return confirm('Delete {{ c.identifier }} ({{ c.criterion_uid }})?');"
+            data-confirm="Delete {{ c.identifier }} ({{ c.criterion_uid }})?"
+            onsubmit="return confirm(this.dataset.confirm);"
             class="fz-inline-form">
         <button type="submit" class="am-btn am-btn-danger am-btn-sm">Delete</button>
       </form>

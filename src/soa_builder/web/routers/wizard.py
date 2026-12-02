@@ -107,6 +107,8 @@ class StepForm:
     data_origin_type: str = ""
     grid: str = ""
     cell: tuple = ()
+    grid_instance: tuple = ()
+    grid_activity: tuple = ()
 
 
 class StepError(ValueError):
@@ -388,11 +390,29 @@ def _add_activity(soa_id: int, form: StepForm) -> None:
     )
 
 
+def _shown(posted: tuple, existing: set) -> set:
+    """The ids the grid page showed, limited to ones that still exist.
+
+    The grid is the desired state only for what it showed: a column or
+    row added since the page loaded (in another tab or the editor) is
+    left alone. A post without the shown ids falls back to every id.
+    """
+    if not posted:
+        return existing
+    shown = set()
+    for value in posted:
+        try:
+            shown.add(int(value))
+        except ValueError:
+            continue
+    return shown & existing
+
+
 def _save_schedule(soa_id: int, form: StepForm, _bg: BackgroundTasks) -> None:
     if not form.grid:
         return
-    instance_ids = {i["id"] for i in _instances(soa_id)}
-    activity_ids = {a["id"] for a in _activities(soa_id)}
+    instance_ids = _shown(form.grid_instance, {i["id"] for i in _instances(soa_id)})
+    activity_ids = _shown(form.grid_activity, {a["id"] for a in _activities(soa_id)})
     wanted = _pairs(form.cell, instance_ids, activity_ids)
     current = {
         pair
@@ -755,6 +775,8 @@ def ui_wizard_step_post(
     data_origin_type: str = Form(""),
     grid: str = Form(""),
     cell: List[str] = Form([]),
+    grid_instance: List[str] = Form([]),
+    grid_activity: List[str] = Form([]),
     activity_id: str = Form(""),
     concept_code: str = Form(""),
 ):
@@ -775,6 +797,8 @@ def ui_wizard_step_post(
         data_origin_type=data_origin_type,
         grid=grid,
         cell=tuple(cell),
+        grid_instance=tuple(grid_instance),
+        grid_activity=tuple(grid_activity),
     )
     completed = list(state["completed_steps"])
     status = state["status"] or STATUS_DRAFT

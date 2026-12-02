@@ -277,3 +277,43 @@ def test_planned_age_ui_rejects_non_finite_bound(raw):
     assert "must be numbers" in resp.text
     assert client.get(f"/soa/{soa_id}/population").status_code == 200
     assert _population(soa_id)["plannedAge"] is None
+
+
+def test_ui_planned_sex_shows_and_keeps_stored_terms_without_ct(monkeypatch):
+    """With the CDISC Library unreachable the page must still show the
+    stored terms ticked, and saving them back must keep them."""
+    soa_id = _new_soa("Planned sex without CT")
+    client.put(
+        f"/soa/{soa_id}/population/planned_sex", json={"codes": ["C16576", "C20197"]}
+    )
+    monkeypatch.setattr(utils, "get_sdtm_ct_rows", lambda *a, **k: {})
+
+    page = client.get(f"/ui/soa/{soa_id}/population")
+    assert 'value="C16576" checked' in page.text
+    assert 'value="C20197" checked' in page.text
+
+    resp = client.post(
+        f"/ui/soa/{soa_id}/population/planned_sex",
+        data={"codes": ["C16576", "C20197"]},
+    )
+    assert resp.status_code == 200
+    sex = client.get(f"/soa/{soa_id}/population").json()["planned_sex"]
+    assert [(s["code"], s["decode"]) for s in sex] == [
+        ("C16576", "F"),
+        ("C20197", "M"),
+    ]
+
+
+def test_ui_planned_sex_new_term_still_needs_ct(monkeypatch):
+    soa_id = _new_soa("Planned sex new term without CT")
+    client.put(f"/soa/{soa_id}/population/planned_sex", json={"codes": ["C16576"]})
+    monkeypatch.setattr(utils, "get_sdtm_ct_rows", lambda *a, **k: {})
+
+    resp = client.post(
+        f"/ui/soa/{soa_id}/population/planned_sex",
+        data={"codes": ["C16576", "C20197"]},
+    )
+
+    assert "not in the planned sex codelist" in resp.text
+    sex = client.get(f"/soa/{soa_id}/population").json()["planned_sex"]
+    assert [s["code"] for s in sex] == ["C16576"]

@@ -105,3 +105,34 @@ def test_element_interventions_of_removed_element_are_dropped():
     _rollback_freeze(soa_id, freeze_id)
 
     assert _links(soa_id) == [("StudyElement_1", "StudyIntervention_1")]
+
+
+def test_element_uid_is_not_reissued_after_delete():
+    soa_id = _create_soa("Element uid never reissued")
+    first = client.post(f"/soa/{soa_id}/elements", json={"name": "Screening"})
+    second = client.post(f"/soa/{soa_id}/elements", json={"name": "Treatment B"})
+    assert first.status_code == 201, first.text
+    deleted_uid = second.json()["element_uid"]
+    resp = client.delete(f"/soa/{soa_id}/elements/{second.json()['id']}")
+    assert resp.status_code in (200, 204), resp.text
+
+    third = client.post(f"/soa/{soa_id}/elements", json={"name": "Follow-up"})
+
+    assert third.json()["element_uid"] != deleted_uid
+
+
+def test_rollback_does_not_move_links_of_a_newer_element():
+    """A freeze holds an element that is later deleted; a new element
+    is created and linked. Rolling back must not hand the new element's
+    links to the restored one."""
+    soa_id = _create_soa("Rollback element uid reuse")
+    client.post(f"/soa/{soa_id}/elements", json={"name": "Screening"})
+    old = client.post(f"/soa/{soa_id}/elements", json={"name": "Treatment B"}).json()
+    freeze_id, _ = _create_freeze(soa_id, "v1")
+    client.delete(f"/soa/{soa_id}/elements/{old['id']}")
+    new = client.post(f"/soa/{soa_id}/elements", json={"name": "Follow-up"}).json()
+    _link(soa_id, new["id"], "StudyIntervention_9")
+
+    _rollback_freeze(soa_id, freeze_id)
+
+    assert (old["element_uid"], "StudyIntervention_9") not in _links(soa_id)

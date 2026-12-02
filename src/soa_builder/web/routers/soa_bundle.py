@@ -291,6 +291,21 @@ def _group_uid_is_referenced(cur, uid: str) -> bool:
     return False
 
 
+def _fresh_group_uid(cur) -> str:
+    """Next ConceptGroup_N that no group has and no study row uses.
+
+    _next_group_uid only looks at existing groups, so on its own it can
+    return the uid of a deleted group that study rows still refer to.
+    """
+    uid = _next_group_uid(cur)
+    prefix, _, number = uid.rpartition("_")
+    n = int(number)
+    while _group_uid_is_referenced(cur, uid):
+        n += 1
+        uid = f"{prefix}_{n}"
+    return uid
+
+
 def _matching_custom_group(cur, signature: Tuple[Any, frozenset]) -> Optional[str]:
     """uid of a custom group here with the same name and concepts."""
     name, codes = signature
@@ -351,7 +366,7 @@ def _import_concept_groups(cur, groups: List[Dict[str, Any]]) -> Dict[str, str]:
             _insert_concept_group(cur, uid, group)
             uid_map[uid] = uid
             continue
-        new_uid = _next_group_uid(cur)
+        new_uid = _fresh_group_uid(cur)
         _insert_concept_group(cur, new_uid, group)
         logger.info(
             "Bundle import: concept group uid %s is in use here; imported as %s",

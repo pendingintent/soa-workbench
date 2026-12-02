@@ -615,3 +615,39 @@ def test_deleting_study_removes_wizard_state(soa_id):
     resp = client.post(f"/ui/soa/{soa_id}/delete", data={"confirm_study_id": study_id})
     assert resp.status_code == 200
     assert _state(soa_id) is None
+
+
+def test_activities_grid_keeps_cells_the_page_did_not_show(soa_id):
+    """The grid is the desired state only for the rows and columns it
+    showed. A cell added since the page loaded (another tab, or the
+    editor) must survive a save from the stale page."""
+    (day1, day8), (vitals, ecg) = _build_schedule(soa_id)
+    client.post(
+        f"/ui/wizard/{soa_id}/activities",
+        data={"action": "save", "grid": "1", "cell": [f"{day8}:{vitals}"]},
+        follow_redirects=False,
+    )
+    # The stale page showed only Day 1, with both activities.
+    resp = client.post(
+        f"/ui/wizard/{soa_id}/activities",
+        data={
+            "action": "save",
+            "grid": "1",
+            "grid_instance": [str(day1)],
+            "grid_activity": [str(vitals), str(ecg)],
+            "cell": [f"{day1}:{ecg}"],
+        },
+        follow_redirects=False,
+    )
+
+    assert resp.status_code == 303
+    assert _cells(soa_id) == {(day1, ecg), (day8, vitals)}
+
+
+def test_activities_page_posts_the_rows_and_columns_it_shows(soa_id):
+    (day1, day8), (vitals, ecg) = _build_schedule(soa_id)
+    page = client.get(f"/ui/wizard/{soa_id}/activities").text
+    for inst in (day1, day8):
+        assert f'name="grid_instance" value="{inst}"' in page
+    for act in (vitals, ecg):
+        assert f'name="grid_activity" value="{act}"' in page

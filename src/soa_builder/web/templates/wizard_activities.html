@@ -1,7 +1,9 @@
 {% extends 'wizard_base.html' %}
 {#- Activities: add rows, then tick which encounter columns each one
-    happens at. The grid posts every ticked "instance:activity" pair;
-    the router treats it as the full desired state. -#}
+    happens at. The grid posts every ticked "instance:activity" pair
+    and the ids of the rows and columns it shows; the router treats
+    the ticks as the full desired state for those rows and columns
+    only. -#}
 {% block step %}
 <div class="fz-create-card fz-create-card-full">
   <h3>Add an activity</h3>
@@ -24,6 +26,8 @@
   <input type="hidden" name="grid" value="1" />
   {% if activities and instances %}
   <p class="am-hint">Tick a box to schedule the activity at that encounter. This builds the Schedule of Activities matrix.</p>
+  {% for inst in instances %}<input type="hidden" name="grid_instance" value="{{ inst.id }}" />{% endfor %}
+  {% for a in activities %}<input type="hidden" name="grid_activity" value="{{ a.id }}" />{% endfor %}
   <div class="am-wizard-matrix-wrap">
   <table class="fz-table am-wizard-grid">
     <tr class="fz-thead-row">

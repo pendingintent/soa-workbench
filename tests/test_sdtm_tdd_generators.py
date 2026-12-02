@@ -471,3 +471,23 @@ def test_tv_rows_per_arm_when_visits_differ_by_arm():
         ("ARMB", 2),
     ]
     assert rows[0]["ARM"] == "Drug A 10 mg"
+
+
+def test_ta_keeps_epochs_whose_instances_have_no_timeline():
+    """member_of_timeline is optional. An instance with none set is not
+    on a sub-timeline, so its epoch stays on the planned path."""
+    soa_id = _seeded_soa("SDTM TA unassigned instances")
+    conn = _connect()
+    try:
+        conn.execute(
+            "UPDATE instances SET member_of_timeline=NULL WHERE soa_id=?", (soa_id,)
+        )
+        conn.execute(
+            "UPDATE decision_instances SET member_of_timeline='' WHERE soa_id=?",
+            (soa_id,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert len(build_sdtm_ta(soa_id)) == 8
