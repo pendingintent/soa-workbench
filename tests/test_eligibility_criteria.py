@@ -449,3 +449,80 @@ def test_ui_row_save_keeps_fields_the_row_does_not_send():
     assert row["description"] == "keep me"
     assert row["label"] is None
     assert row["text"] == "Edited text"
+
+
+def test_ui_row_save_error_page_does_not_fetch_ct_on_event_loop(monkeypatch):
+    """The async row-save handler renders its error page with the
+    category list, which can download the SDTM CT package. That must
+    run in the threadpool, not on the event loop, or one failed save
+    stalls every request while the download runs."""
+    import asyncio
+
+    on_loop = []
+
+    def _rows(*args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+            on_loop.append(True)
+        except RuntimeError:
+            pass
+        return {
+            "slug": "sdtmct-2026-09-25",
+            "rows": [_term("C66797", "C25532", "INCLUSION")],
+        }
+
+    soa_id = _new_soa("Elig UI error off loop")
+    _create(soa_id)
+    second = _create(soa_id, name="INCL02", identifier="I2", text="Second")
+    monkeypatch.setattr(utils, "get_sdtm_ct_rows", _rows)
+
+    resp = client.post(
+        f"/ui/soa/{soa_id}/eligibility_criteria/{second['id']}/update",
+        data={"name": "INCL01", "identifier": "I2", "text": "Second"},
+    )
+
+    assert resp.status_code == 200
+    assert "already used" in resp.text
+    assert on_loop == []
+
+
+def test_ui_row_save_keeps_stored_category_when_ct_is_unavailable(monkeypatch):
+    """The row always posts its stored category. With the CDISC Library
+    unreachable, saving a label or text change must still work; only a
+    real category change needs the codelist."""
+    soa_id = _new_soa("Elig save without CT")
+    created = _create(soa_id)
+    monkeypatch.setattr(utils, "get_sdtm_ct_rows", lambda *a, **k: {})
+
+    resp = client.post(
+        f"/ui/soa/{soa_id}/eligibility_criteria/{created['id']}/update",
+        data={
+            "identifier": "I1",
+            "name": "INCL01",
+            "label": "New label",
+            "category_code": "C25532",
+            "text": "Edited text",
+        },
+    )
+
+    assert resp.status_code in (200, 303), resp.text
+    (row,) = client.get(f"/soa/{soa_id}/eligibility_criteria").json()
+    assert row["label"] == "New label"
+    assert row["text"] == "Edited text"
+    assert row["category_code"] == "C25532"
+    assert row["category_decode"] == created["category_decode"]
+
+
+def test_changing_category_still_needs_the_codelist(monkeypatch):
+    soa_id = _new_soa("Elig change category without CT")
+    created = _create(soa_id)
+    monkeypatch.setattr(utils, "get_sdtm_ct_rows", lambda *a, **k: {})
+
+    resp = client.patch(
+        f"/soa/{soa_id}/eligibility_criteria/{created['id']}",
+        json={"category_code": "C25370"},
+    )
+
+    assert resp.status_code == 400
+    (row,) = client.get(f"/soa/{soa_id}/eligibility_criteria").json()
+    assert row["category_code"] == "C25532"

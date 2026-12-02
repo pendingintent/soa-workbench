@@ -237,7 +237,13 @@ def update_criterion(
         )
     if payload.text is not None:
         changes["text"] = _required(payload.text, "Text")
-    if payload.category_code is not None:
+    # The row form always posts the stored category. Only a real change
+    # is checked against the codelist, so edits still save while the
+    # CDISC Library is unreachable.
+    if (
+        payload.category_code is not None
+        and payload.category_code.strip() != before["category_code"]
+    ):
         code, decode, version = _category(payload.category_code)
         changes.update(
             category_code=code, category_decode=decode, category_version=version
@@ -422,7 +428,9 @@ async def ui_update_criterion(request: Request, soa_id: int, criterion_id: int):
     """Save one row. Only the fields the row form sends are changed:
     the row has no description input, so the description is kept,
     while a label sent blank is cleared."""
-    _require_soa(soa_id)
+    # _page reads SQLite and may download the SDTM CT package, so
+    # every blocking call runs in the threadpool, not on the loop.
+    await run_in_threadpool(_require_soa, soa_id)
     fields = await read_form_fields(request, _UI_UPDATE_FIELDS)
     try:
         await run_in_threadpool(
@@ -434,11 +442,13 @@ async def ui_update_criterion(request: Request, soa_id: int, criterion_id: int):
     except HTTPException as exc:
         if exc.status_code == 404:
             raise
-        return _page(request, soa_id, str(exc.detail))
+        error = str(exc.detail)
     except sqlite3.Error:
         logger.exception("Updating eligibility criterion failed")
-        return _page(request, soa_id, "Could not save the criterion")
-    return _back(soa_id)
+        error = "Could not save the criterion"
+    else:
+        return _back(soa_id)
+    return await run_in_threadpool(_page, request, soa_id, error)
 
 
 def _move(soa_id: int, criterion_id: int, step: int) -> None:
