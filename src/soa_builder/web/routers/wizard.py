@@ -342,14 +342,29 @@ def _main_timeline_uid(soa_id: int) -> str:
     )
     if rows:
         return rows[0][0]
-    created = timelines_router.create_schedule_timeline(
-        soa_id,
-        ScheduleTimelineCreate(name=MAIN_TIMELINE_NAME, main_timeline=True),
-    )
+    try:
+        created = timelines_router.create_schedule_timeline(
+            soa_id,
+            ScheduleTimelineCreate(name=MAIN_TIMELINE_NAME, main_timeline=True),
+        )
+    except HTTPException:
+        # Another request (a double submit) may have created it since
+        # the check above; use that one.
+        rows = _rows(
+            "SELECT schedule_timeline_uid FROM schedule_timelines"
+            " WHERE soa_id=? AND main_timeline=1 ORDER BY order_index LIMIT 1",
+            (soa_id,),
+        )
+        if rows:
+            return rows[0][0]
+        raise
     return created["schedule_timeline_uid"]
 
 
 def _add_encounter(soa_id: int, form: StepForm) -> None:
+    # Resolve the timeline first, so a failure leaves no encounter
+    # without its matrix column.
+    timeline_uid = _main_timeline_uid(soa_id)
     visit = visits_router.add_visit(
         soa_id,
         VisitCreate(
@@ -372,7 +387,7 @@ def _add_encounter(soa_id: int, form: StepForm) -> None:
             name=form.name.strip(),
             label=form.label or None,
             encounter_uid=encounter_uid,
-            member_of_timeline=_main_timeline_uid(soa_id),
+            member_of_timeline=timeline_uid,
         ),
     )
 

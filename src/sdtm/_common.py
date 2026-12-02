@@ -55,3 +55,58 @@ def main_timeline_uid(cur: sqlite3.Cursor, soa_id: int) -> str:
     )
     row = cur.fetchone()
     return row[0] if row else ""
+
+
+# SDTMIG v3.4 lengths: TE/TA ETCD is at most 8 characters and ARMCD at
+# most 20. Both are keys (STUDYID+ETCD in TE, STUDYID+ARMCD+TAETORD in
+# TA), so they must also be unique.
+ETCD_MAX_LENGTH = 8
+ARMCD_MAX_LENGTH = 20
+
+
+def unique_codes(sources, max_length: int) -> dict:
+    """Map each key to a code from its text: cut to max_length and made
+    unique (ignoring case) by replacing the tail with 2, 3, ...
+
+    ``sources`` is an ordered iterable of (key, text); the first holder
+    of a code keeps it, so the result is the same on every run.
+    """
+    codes = {}
+    used: set[str] = set()
+    for key, text in sources:
+        base = text[:max_length]
+        code = base
+        suffix = 2
+        while code.upper() in used:
+            tail = str(suffix)
+            code = base[: max_length - len(tail)] + tail
+            suffix += 1
+        used.add(code.upper())
+        codes[key] = code
+    return codes
+
+
+def element_codes(cur: sqlite3.Cursor, soa_id: int) -> dict:
+    """ETCD per element row id: StudyElement/@label, falling back to
+    @name, unique within the study and at most 8 characters."""
+    cur.execute(
+        "SELECT id, label, name FROM element WHERE soa_id=? ORDER BY order_index, id",
+        (soa_id,),
+    )
+    return unique_codes(
+        ((row_id, first_text(label, name)) for row_id, label, name in cur.fetchall()),
+        ETCD_MAX_LENGTH,
+    )
+
+
+def arm_codes(cur: sqlite3.Cursor, soa_id: int) -> dict:
+    """ARMCD per arm uid: StudyArm/@label, falling back to @name,
+    unique within the study and at most 20 characters."""
+    cur.execute(
+        "SELECT arm_uid, label, name FROM arm WHERE soa_id=? ORDER BY order_index, id",
+        (soa_id,),
+    )
+    return unique_codes(
+        ((uid, first_text(label, name)) for uid, label, name in cur.fetchall()),
+        ARMCD_MAX_LENGTH,
+    )

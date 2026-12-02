@@ -10,6 +10,7 @@ import uuid
 
 import pytest
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from soa_builder.web.app import app
@@ -651,3 +652,74 @@ def test_activities_page_posts_the_rows_and_columns_it_shows(soa_id):
         assert f'name="grid_instance" value="{inst}"' in page
     for act in (vitals, ecg):
         assert f'name="grid_activity" value="{act}"' in page
+
+
+def test_concurrent_main_timeline_create_is_refused(monkeypatch):
+    """Two requests can both pass the up-front main-timeline check.
+    The insert itself must refuse a second main timeline."""
+    from soa_builder.web.routers import schedule_timelines as timelines_router
+
+    soa_id = client.post("/soa", json={"name": "Two mains race"}).json()["id"]
+    monkeypatch.setattr(timelines_router, "_assert_main_unique", lambda *a, **k: None)
+    first = client.post(
+        f"/soa/{soa_id}/schedule_timelines",
+        json={"name": "Main", "main_timeline": True},
+    )
+    second = client.post(
+        f"/soa/{soa_id}/schedule_timelines",
+        json={"name": "Main", "main_timeline": True},
+    )
+
+    assert first.status_code in (200, 201)
+    assert second.status_code == 400
+    assert (
+        len(
+            _query(
+                "SELECT 1 FROM schedule_timelines WHERE soa_id=? AND main_timeline=1",
+                (soa_id,),
+            )
+        )
+        == 1
+    )
+
+
+def test_wizard_uses_the_main_timeline_another_request_created(monkeypatch, soa_id):
+    """If another request creates the main timeline between the wizard's
+    check and its own create, the wizard uses that timeline instead of
+    failing after the encounter is already saved."""
+    from soa_builder.web.routers import schedule_timelines as timelines_router
+
+    real_create = timelines_router.create_schedule_timeline
+
+    def _lose_the_race(sid, payload):
+        real_create(sid, payload)  # the other request wins
+        raise HTTPException(400, "Only one main_timeline can exist in a SOA")
+
+    monkeypatch.setattr(timelines_router, "create_schedule_timeline", _lose_the_race)
+
+    resp = _post(soa_id, "encounters", action="add", name="Day 1")
+
+    assert resp.status_code == 303
+    (main,) = _query(
+        "SELECT schedule_timeline_uid FROM schedule_timelines"
+        " WHERE soa_id=? AND main_timeline=1",
+        (soa_id,),
+    )
+    assert _query(
+        "SELECT member_of_timeline FROM instances WHERE soa_id=?", (soa_id,)
+    ) == [main]
+
+
+def test_wizard_saves_no_encounter_when_the_timeline_cannot_be_made(
+    monkeypatch, soa_id
+):
+    from soa_builder.web.routers import schedule_timelines as timelines_router
+
+    def _fail(*a, **k):
+        raise HTTPException(400, "Schedule Timeline name is required")
+
+    monkeypatch.setattr(timelines_router, "create_schedule_timeline", _fail)
+
+    _post(soa_id, "encounters", action="add", name="Day 1")
+
+    assert _query("SELECT 1 FROM visit WHERE soa_id=?", (soa_id,)) == []

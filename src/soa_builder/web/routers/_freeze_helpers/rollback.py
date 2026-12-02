@@ -18,7 +18,7 @@ from ._shared import (
     reserve_timeline_uid_floor,
     timezone,
 )
-from .capture import _table_columns
+from .capture import _TIMELINE_DURATION_COLUMNS, _table_columns
 from .store import _create_freeze, _get_freeze
 
 
@@ -164,6 +164,35 @@ def _restore_rows(cur, soa_id: int, table: str, rows, enabled: bool) -> int:
         )
         written += 1
     return written
+
+
+def _live_timeline_durations(cur, soa_id: int, snap_timelines) -> dict:
+    """Planned durations of the live timelines, by uid, when the
+    snapshot predates them (no planned_duration_* keys, taken before
+    m0116). Rollback then keeps each timeline's live duration, as it
+    does for study design fields an older freeze lacks."""
+    if not snap_timelines or any("planned_duration_text" in t for t in snap_timelines):
+        return {}
+    if not _table_has_columns(cur, "schedule_timelines", _TIMELINE_DURATION_COLUMNS):
+        return {}
+    cur.execute(
+        f"SELECT schedule_timeline_uid, {','.join(_TIMELINE_DURATION_COLUMNS)}"
+        " FROM schedule_timelines WHERE soa_id=?",
+        (soa_id,),
+    )
+    return {row[0]: row[1:] for row in cur.fetchall() if row[0]}
+
+
+def _keep_timeline_durations(cur, soa_id: int, durations: dict) -> None:
+    """Write live durations back onto restored timelines with the same
+    uid (see _live_timeline_durations)."""
+    sets = ", ".join(f"{col}=?" for col in _TIMELINE_DURATION_COLUMNS)
+    for uid, values in durations.items():
+        cur.execute(
+            f"UPDATE schedule_timelines SET {sets}"
+            " WHERE soa_id=? AND schedule_timeline_uid=?",
+            (*values, soa_id, uid),
+        )
 
 
 def _restore_study_design(cur, soa_id: int, design: Optional[dict]) -> None:
@@ -315,6 +344,11 @@ def _rollback_freeze(soa_id: int, freeze_id: int) -> dict:
         cur.execute("DELETE FROM visit WHERE soa_id=?", (soa_id,))
     if restore_instances:
         cur.execute("DELETE FROM instances WHERE soa_id=?", (soa_id,))
+    live_durations = (
+        _live_timeline_durations(cur, soa_id, snap_timelines)
+        if restore_timelines
+        else {}
+    )
     if restore_timelines:
         cur.execute("DELETE FROM schedule_timelines WHERE soa_id=?", (soa_id,))
     if restore_decisions:
@@ -493,6 +527,7 @@ def _rollback_freeze(soa_id: int, freeze_id: int) -> dict:
     timelines_written = _restore_rows(
         cur, soa_id, "schedule_timelines", snap_timelines, restore_timelines
     )
+    _keep_timeline_durations(cur, soa_id, live_durations)
     decisions_written = _restore_rows(
         cur, soa_id, "decision_instances", snap_decisions, restore_decisions
     )

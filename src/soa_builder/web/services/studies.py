@@ -6,6 +6,7 @@ the study_id uniqueness rule is enforced in one place.
 """
 
 import logging
+import sqlite3
 
 from datetime import datetime
 from datetime import timezone
@@ -57,6 +58,11 @@ def _clean(value: Optional[str]) -> Optional[str]:
     return (value or "").strip() or None
 
 
+def _is_study_id_conflict(exc: sqlite3.IntegrityError) -> bool:
+    """True when the error is the unique study_id index."""
+    return "UNIQUE" in str(exc) and "study_id" in str(exc)
+
+
 def create_soa_record(
     name: str,
     study_id: Optional[str] = None,
@@ -75,17 +81,23 @@ def create_soa_record(
             cur.execute("SELECT 1 FROM soa WHERE study_id=?", (clean_study_id,))
             if cur.fetchone():
                 raise DuplicateStudyIdError("study_id already exists")
-        cur.execute(
-            "INSERT INTO soa (name, created_at, study_id, study_label,"
-            " study_description) VALUES (?,?,?,?,?)",
-            (
-                name,
-                datetime.now(timezone.utc).isoformat(),
-                clean_study_id,
-                _clean(study_label),
-                _clean(study_description),
-            ),
-        )
+        try:
+            cur.execute(
+                "INSERT INTO soa (name, created_at, study_id, study_label,"
+                " study_description) VALUES (?,?,?,?,?)",
+                (
+                    name,
+                    datetime.now(timezone.utc).isoformat(),
+                    clean_study_id,
+                    _clean(study_label),
+                    _clean(study_description),
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            # Another request took the study_id after the check above.
+            if clean_study_id and _is_study_id_conflict(exc):
+                raise DuplicateStudyIdError("study_id already exists") from exc
+            raise
         conn.commit()
         return cur.lastrowid
     finally:
@@ -120,17 +132,22 @@ def update_soa_record(
         )
         if cur.fetchone():
             raise DuplicateStudyIdError("study_id already exists")
-        cur.execute(
-            "UPDATE soa SET name=?, study_id=?, study_label=?,"
-            " study_description=? WHERE id=?",
-            (
-                _clean(name),
-                new_study_id,
-                _clean(study_label),
-                _clean(study_description),
-                soa_id,
-            ),
-        )
+        try:
+            cur.execute(
+                "UPDATE soa SET name=?, study_id=?, study_label=?,"
+                " study_description=? WHERE id=?",
+                (
+                    _clean(name),
+                    new_study_id,
+                    _clean(study_label),
+                    _clean(study_description),
+                    soa_id,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            if _is_study_id_conflict(exc):
+                raise DuplicateStudyIdError("study_id already exists") from exc
+            raise
         conn.commit()
     finally:
         conn.close()

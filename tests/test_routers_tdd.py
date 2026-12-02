@@ -149,7 +149,7 @@ def test_download_tdd_ta_with_data():
     rec = dict(zip(col_names, data["rows"][0]))
     assert rec["DOMAIN"] == "TA"
     assert rec["ARMCD"] == "ArmA"
-    assert rec["ETCD"] == "EL-SCREEN"
+    assert rec["ETCD"] == "EL-SCREE"  # SDTMIG: 8 chars
     assert rec["EPOCH"] == "Screening"
     assert rec["TAETORD"] == 1
 
@@ -168,7 +168,7 @@ def test_download_tdd_te_with_data():
     col_names = [c["name"] for c in data["columns"]]
     rec = dict(zip(col_names, data["rows"][0]))
     assert rec["DOMAIN"] == "TE"
-    assert rec["ETCD"] == "EL-RUN-IN"
+    assert rec["ETCD"] == "EL-RUN-I"  # SDTMIG: 8 chars
     assert "TESTRL" in rec
     assert "TEENRL" in rec
     assert rec["TEDUR"] == ""

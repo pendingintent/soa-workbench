@@ -84,7 +84,7 @@
     <span class="am-ml-auto am-flex-row" style="gap:6px;">
       <button onclick="toggleEdit('edit-{{ g.id }}')" class="am-btn am-btn-slate am-btn-xs">Edit</button>
       <form action="/ui/concept-groups/{{ g.id }}/delete" method="post" class="am-inline-form"
-            onsubmit="return confirm('Delete group \'{{ g.name }}\'? This will also remove it from all activities.');">
+            data-confirm="Delete group '{{ g.name }}'? This will also remove it from all activities." onsubmit="return confirm(this.dataset.confirm);">
         <button type="submit" class="am-btn am-btn-danger am-btn-xs">Delete</button>
       </form>
     </span>

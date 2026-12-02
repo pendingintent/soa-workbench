@@ -249,6 +249,18 @@ def create_schedule_timeline(soa_id: int, payload: ScheduleTimelineCreate):
 
     conn = _connect()
     cur = conn.cursor()
+    # Take the write lock before checking again: two requests can both
+    # pass the check above, and only one may add the main timeline.
+    cur.execute("BEGIN IMMEDIATE")
+    if payload.main_timeline:
+        cur.execute(
+            "SELECT 1 FROM schedule_timelines WHERE soa_id=? AND main_timeline=1",
+            (soa_id,),
+        )
+        if cur.fetchone():
+            conn.rollback()
+            conn.close()
+            raise HTTPException(400, "Only one main_timeline can exist in a SOA")
     cur.execute(
         "SELECT COALESCE(MAX(order_index),0) FROM schedule_timelines WHERE soa_id=?",
         (soa_id,),

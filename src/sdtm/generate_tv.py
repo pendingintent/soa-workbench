@@ -2,7 +2,7 @@
 
 import re
 
-from sdtm._common import first_text, sponsor_study_id
+from sdtm._common import arm_codes, first_text, sponsor_study_id
 from soa_builder.web.db import _connect
 
 # "Day -14", "day 1", "15", "-14". Unicode minus is accepted.
@@ -30,7 +30,7 @@ def build_sdtm_tv(soa_id: int) -> list[dict]:
       VISITNUM = Encounter order (visit.order_index, the next chain)
       VISIT    = Encounter/@label (falls back to @name)
       VISITDY  = Encounter/@scheduledAt/Timing/@label (study day)
-      ARMCD    = StudyArm/@label (falls back to @name)
+      ARMCD    = StudyArm/@label (falls back to @name), as in TA
       ARM      = StudyArm/@description (falls back to @label, @name)
       TVSTRL   = Encounter/@transitionStartRule/TransitionRule/@text
       TVENRL   = Encounter/@transitionEndRule/TransitionRule/@text
@@ -94,10 +94,12 @@ def build_sdtm_tv(soa_id: int) -> list[dict]:
         """,
         (soa_id,),
     )
+    rows = cur.fetchall()
+    armcd = arm_codes(cur, soa_id)
     arm_map: dict[str, dict[str, tuple[str, str]]] = {}
-    for enc_uid, arm_uid, name, label, desc, _order in cur.fetchall():
+    for enc_uid, arm_uid, name, label, desc, _order in rows:
         arm_map.setdefault(enc_uid, {})[arm_uid] = (
-            first_text(label, name),
+            armcd[arm_uid],
             first_text(desc, label, name),
         )
     conn.close()
