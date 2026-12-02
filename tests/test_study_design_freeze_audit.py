@@ -34,6 +34,7 @@ def sdtm_ct(monkeypatch):
             _term("C66732", "C16576", "F"),
             _term("C66732", "C20197", "M"),
             _term("C66781", "C29848", "YEARS"),
+            _term("C66797", "C25532", "INCLUSION"),
         ],
     }
     monkeypatch.setattr(utils, "get_sdtm_ct_rows", lambda *a, **k: payload)
@@ -181,3 +182,56 @@ def test_study_design_writes_are_audited():
     last_before, last_after = json.loads(rows[-1][1]), json.loads(rows[-1][2])
     assert last_before["planned_age_min"] == 18
     assert last_after["planned_age_min"] is None
+
+
+def _drop_snapshot_keys(freeze_id: int, *keys: str) -> None:
+    """Make a freeze look like one taken before keys were captured."""
+    conn = _connect()
+    try:
+        (raw,) = conn.execute(
+            "SELECT snapshot_json FROM soa_freeze WHERE id=?", (freeze_id,)
+        ).fetchone()
+        snap = json.loads(raw)
+        for key in keys:
+            snap.pop(key, None)
+        conn.execute(
+            "UPDATE soa_freeze SET snapshot_json=? WHERE id=?",
+            (json.dumps(snap), freeze_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("older_side", ["left", "right"])
+def test_diff_with_older_freeze_reports_no_phantom_changes(older_side):
+    """A freeze taken before a section was captured has no key for it.
+    The diff must call that section unavailable, not list everything
+    on the other side as added or removed."""
+    soa_id = _new_soa(f"Design diff old {older_side}")
+    _set_design(soa_id, "C82639", ["C16576"], 18, 65)
+    resp = client.post(
+        f"/soa/{soa_id}/eligibility_criteria",
+        json={
+            "name": "INCL01",
+            "identifier": "I1",
+            "category_code": "C25532",
+            "text": "Consent",
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    left = _freeze(soa_id, "v1")
+    right = _freeze(soa_id, "v2")
+    older = left if older_side == "left" else right
+    _drop_snapshot_keys(older, "study_design", "eligibility_criteria")
+
+    diff = _diff_freezes(soa_id, left, right)
+
+    for key in ("study_design", "eligibility_criteria"):
+        section = diff["entities"][key]
+        assert section["data_unavailable"] is True, key
+        assert (section["added"], section["removed"], section["changed"]) == (
+            [],
+            [],
+            [],
+        ), key

@@ -141,3 +141,37 @@ def test_skips_study_with_two_sponsor_typed_organizations():
     m0121_sponsor_role_from_org_type()
 
     assert _sponsor_roles(soa_id) == []
+
+
+# --- Bundle import ------------------------------------------------------
+
+
+def test_imported_older_bundle_gets_its_sponsor_role():
+    """m0121 runs once; a bundle exported before v1.8.0 and imported
+    later must get the sponsor role the migration gives stored
+    studies."""
+    from soa_builder.web.routers import soa_bundle
+
+    soa_id = _new_soa("Bundle typed sponsor")
+    sponsor = _org(soa_id, 1, SPONSOR_ROLE_CODE)
+    bundle = soa_bundle._export_soa_bundle(soa_id)
+    assert not bundle.get("role")
+
+    new_soa = soa_bundle._import_soa_bundle(bundle)["soa_id"]
+
+    assert _sponsor(new_soa) == sponsor
+    assert len(_sponsor_roles(new_soa)) == 1
+
+
+def test_imported_bundle_with_sponsor_role_gets_no_second_one():
+    from soa_builder.web.routers import soa_bundle
+
+    soa_id = _new_soa("Bundle with sponsor role")
+    sponsor = _org(soa_id, 1, SPONSOR_ROLE_CODE)
+    m0121_sponsor_role_from_org_type()
+    bundle = soa_bundle._export_soa_bundle(soa_id)
+
+    new_soa = soa_bundle._import_soa_bundle(bundle)["soa_id"]
+
+    assert len(_sponsor_roles(new_soa)) == 1
+    assert _sponsor(new_soa) == sponsor

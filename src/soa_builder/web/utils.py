@@ -472,15 +472,21 @@ def _next_uid_from_counter(
         )
     elif resync:
         seed = seed_fn()
-    # Read and advance in one statement under the write lock, so two
-    # connections can never take the same number. A separate SELECT
-    # then UPDATE could: Python's sqlite3 runs a SELECT before the
-    # first write in autocommit, so another export could commit in
-    # between.
+    # Advance first, then read back. The UPDATE takes the write lock,
+    # and the SELECT runs in the same transaction, so no other
+    # connection can advance the counter in between and two
+    # connections never take the same number. Reading first, as a
+    # separate SELECT, could race: Python's sqlite3 runs a SELECT
+    # before the first write in autocommit. (No UPDATE-returning clause:
+    # it needs SQLite 3.35+, and the linked SQLite is not pinned.)
     cur.execute(
         "UPDATE uid_counter SET next_n = MAX(next_n, ?) + 1"
-        " WHERE soa_id=? AND prefix=? RETURNING next_n - 1",
+        " WHERE soa_id=? AND prefix=?",
         ((seed + 1) if seed is not None else 0, soa_id, prefix),
+    )
+    cur.execute(
+        "SELECT next_n - 1 FROM uid_counter WHERE soa_id=? AND prefix=?",
+        (soa_id, prefix),
     )
     (n,) = cur.fetchone()
     return f"{prefix}{n}"

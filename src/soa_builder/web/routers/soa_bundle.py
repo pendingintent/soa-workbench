@@ -22,6 +22,10 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 
 from ..db import _connect
+from ..services.sponsor_role import (
+    add_sponsor_role_from_org_type,
+    record_sponsor_role_audit,
+)
 from ..utils import dedupe_extension_attribute_uids
 from .concept_groups import _next_group_uid
 
@@ -261,16 +265,65 @@ def _insert_concept_group(cur, uid: str, group: Dict[str, Any]) -> None:
         )
 
 
+# Study tables that refer to a concept group by uid. A custom group's
+# delete leaves these references behind.
+_CONCEPT_GROUP_REF_TABLES = (
+    "activity_concept",
+    "activity_surrogate",
+    "biomedical_concept_surrogate",
+    "activity_grouping_extension",
+)
+
+
+def _group_uid_is_referenced(cur, uid: str) -> bool:
+    """True when a study row here still refers to uid."""
+    for table in _CONCEPT_GROUP_REF_TABLES:
+        if not _table_exists(cur, table):
+            continue
+        if _CONCEPT_GROUP_UID_COL not in _table_columns(cur, table):
+            continue
+        cur.execute(
+            f"SELECT 1 FROM {table} WHERE {_CONCEPT_GROUP_UID_COL}=? LIMIT 1",
+            (uid,),
+        )
+        if cur.fetchone():
+            return True
+    return False
+
+
+def _matching_custom_group(cur, signature: Tuple[Any, frozenset]) -> Optional[str]:
+    """uid of a custom group here with the same name and concepts."""
+    name, codes = signature
+    cur.execute(
+        "SELECT concept_group_uid FROM concept_group"
+        " WHERE name IS ? AND COALESCE(source, 'custom') <> 'cdisc' ORDER BY id",
+        (name,),
+    )
+    for (uid,) in cur.fetchall():
+        if _group_signature(cur, uid) == signature:
+            return uid
+    return None
+
+
 def _import_concept_groups(cur, groups: List[Dict[str, Any]]) -> Dict[str, str]:
     """Match or create each bundled group; return {bundle uid: uid here}.
 
     A CDISC group's uid comes from its CDISC scheme and value ids, so
     the group with that uid is the same group even when a later sync
-    changed its concepts; it is reused, or created when absent. A
-    custom group is reused when the group with its uid has the same
-    name and concepts, created under its uid when that uid is free,
-    and otherwise created under a new ConceptGroup_N, so the study
-    never points at an unrelated group that happens to share a number.
+    changed its concepts; it is reused, or created when absent.
+
+    A custom group is resolved in this order:
+
+    1. the group here with the same uid, if it has the same name and
+       concepts;
+    2. any other custom group here with the same name and concepts
+       (e.g. one an earlier import of this bundle created), so
+       re-importing never piles up duplicates;
+    3. a new group under the bundle's uid, only if that uid is unused
+       here: no group has it and no study row refers to it (a deleted
+       group leaves its uid on study rows, which would then point at
+       the imported group);
+    4. otherwise a new group under a new ConceptGroup_N.
     """
     uid_map: Dict[str, str] = {}
     for group in groups:
@@ -278,21 +331,30 @@ def _import_concept_groups(cur, groups: List[Dict[str, Any]]) -> Dict[str, str]:
         if not uid:
             continue
         existing = _group_signature(cur, uid)
-        if existing is None:
-            _insert_concept_group(cur, uid, group)
+        if group.get("source") == "cdisc":
+            if existing is None:
+                _insert_concept_group(cur, uid, group)
             uid_map[uid] = uid
             continue
         wanted = (
             group.get("name"),
             frozenset(c.get("concept_code") for c in group.get("concepts") or []),
         )
-        if group.get("source") == "cdisc" or existing == wanted:
+        if existing == wanted:
+            uid_map[uid] = uid
+            continue
+        match = _matching_custom_group(cur, wanted)
+        if match:
+            uid_map[uid] = match
+            continue
+        if existing is None and not _group_uid_is_referenced(cur, uid):
+            _insert_concept_group(cur, uid, group)
             uid_map[uid] = uid
             continue
         new_uid = _next_group_uid(cur)
         _insert_concept_group(cur, new_uid, group)
         logger.info(
-            "Bundle import: concept group %s is a different group here; imported as %s",
+            "Bundle import: concept group uid %s is in use here; imported as %s",
             uid,
             new_uid,
         )
@@ -521,12 +583,16 @@ def _import_soa_bundle(
             id_maps[table] = _import_table(cur, table, rows, new_soa_id, id_maps)
         # Bundles exported before the uid fix can hold duplicates.
         dedupe_extension_attribute_uids(cur, new_soa_id)
+        # Bundles exported before v1.8.0 can type their sponsor
+        # organization without a sponsor role (see migration m0121).
+        sponsor_audit = add_sponsor_role_from_org_type(cur, new_soa_id)
         conn.commit()
     except (sqlite3.Error, HTTPException):
         conn.rollback()
         raise
     finally:
         conn.close()
+    record_sponsor_role_audit(sponsor_audit)
     return {"soa_id": new_soa_id, "name": soa_name}
 
 

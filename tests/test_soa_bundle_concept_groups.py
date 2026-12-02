@@ -84,20 +84,26 @@ def _concepts(uid: str) -> list:
     )
 
 
+def _unique_name(base: str) -> str:
+    """Group names are matched on import across the shared test DB."""
+    return f"{base} {uuid.uuid4().hex[:8]}"
+
+
 def _unique_uid() -> str:
     return f"ConceptGroup_{900000 + uuid.uuid4().int % 90000}"
 
 
 def test_export_carries_referenced_groups_and_their_concepts():
     uid = _unique_uid()
-    _group(uid, "Vital signs", ["C25298", "C25206"])
+    name = _unique_name("Vital signs")
+    _group(uid, name, ["C25298", "C25206"])
     soa_id = _study_using(uid)
 
     bundle = soa_bundle._export_soa_bundle(soa_id)
 
     (group,) = bundle["concept_groups"]
     assert group["concept_group_uid"] == uid
-    assert group["name"] == "Vital signs"
+    assert group["name"] == name
     assert sorted(c["concept_code"] for c in group["concepts"]) == [
         "C25206",
         "C25298",
@@ -106,7 +112,7 @@ def test_export_carries_referenced_groups_and_their_concepts():
 
 def test_import_on_same_workbench_reuses_the_group():
     uid = _unique_uid()
-    _group(uid, "Vital signs", ["C25298"])
+    _group(uid, _unique_name("Vital signs"), ["C25298"])
     bundle = soa_bundle._export_soa_bundle(_study_using(uid))
 
     new_soa = soa_bundle._import_soa_bundle(bundle)["soa_id"]
@@ -120,11 +126,13 @@ def test_import_on_same_workbench_reuses_the_group():
 
 def test_import_on_another_workbench_recreates_the_group():
     uid = _unique_uid()
-    _group(uid, "Vital signs", ["C25298", "C25206"])
+    _group(uid, _unique_name("Vital signs"), ["C25298", "C25206"])
     bundle = soa_bundle._export_soa_bundle(_study_using(uid))
-    # The target workbench has never seen this group.
+    # The target workbench has never seen this group, nor any study
+    # that refers to it.
     _exec("DELETE FROM concept_group_concept WHERE concept_group_uid=?", (uid,))
     _exec("DELETE FROM concept_group WHERE concept_group_uid=?", (uid,))
+    _exec("DELETE FROM biomedical_concept_surrogate WHERE concept_group_uid=?", (uid,))
 
     new_soa = soa_bundle._import_soa_bundle(bundle)["soa_id"]
 
@@ -134,10 +142,10 @@ def test_import_on_another_workbench_recreates_the_group():
 
 def test_import_never_points_at_an_unrelated_group_with_the_same_uid():
     uid = _unique_uid()
-    _group(uid, "Vital signs", ["C25298"])
+    _group(uid, _unique_name("Vital signs"), ["C25298"])
     bundle = soa_bundle._export_soa_bundle(_study_using(uid))
     # On the target workbench that number belongs to another group.
-    _group(uid, "Hematology", ["C51948"])
+    _group(uid, _unique_name("Hematology"), ["C51948"])
 
     new_soa = soa_bundle._import_soa_bundle(bundle)["soa_id"]
 
@@ -163,10 +171,63 @@ def test_cdisc_group_is_matched_by_its_cdisc_uid():
 
 def test_older_bundle_without_groups_imports_unchanged():
     uid = _unique_uid()
-    _group(uid, "Vital signs", ["C25298"])
+    _group(uid, _unique_name("Vital signs"), ["C25298"])
     bundle = soa_bundle._export_soa_bundle(_study_using(uid))
     bundle.pop("concept_groups")
 
     new_soa = soa_bundle._import_soa_bundle(bundle)["soa_id"]
 
     assert _imported_group_uid(new_soa) == uid
+
+
+def _groups_named(name: str) -> list:
+    return [
+        r[0]
+        for r in _query(
+            "SELECT concept_group_uid FROM concept_group WHERE name=?", (name,)
+        )
+    ]
+
+
+def test_reimporting_a_bundle_does_not_pile_up_duplicate_groups():
+    """The bundle's uid belongs to a different group here, so the first
+    import creates a new group; later imports must reuse it."""
+    uid = _unique_uid()
+    name = f"Vital signs {uuid.uuid4().hex[:6]}"
+    _group(uid, name, ["C25298"])
+    bundle = soa_bundle._export_soa_bundle(_study_using(uid))
+    _group(uid, f"Hematology {uuid.uuid4().hex[:6]}", ["C51948"])
+
+    first = soa_bundle._import_soa_bundle(bundle)["soa_id"]
+    second = soa_bundle._import_soa_bundle(bundle)["soa_id"]
+
+    assert _imported_group_uid(first) == _imported_group_uid(second)
+    assert len(_groups_named(name)) == 1
+
+
+def test_import_does_not_revive_a_deleted_groups_uid():
+    """Deleting a custom group leaves its uid on study rows here. An
+    imported group must not take that uid, or those rows would start
+    pointing at it."""
+    uid = _unique_uid()
+    _group(uid, _unique_name("Local group"), ["C25298"])
+    local_soa = _study_using(uid)
+    _exec("DELETE FROM concept_group_concept WHERE concept_group_uid=?", (uid,))
+    _exec("DELETE FROM concept_group WHERE concept_group_uid=?", (uid,))
+    # A bundle from another workbench whose own group has that number.
+    _group(uid, _unique_name("Foreign group"), ["C51948"])
+    bundle = soa_bundle._export_soa_bundle(_study_using(uid))
+    _exec("DELETE FROM concept_group_concept WHERE concept_group_uid=?", (uid,))
+    _exec("DELETE FROM concept_group WHERE concept_group_uid=?", (uid,))
+    _exec(
+        "DELETE FROM biomedical_concept_surrogate WHERE concept_group_uid=?"
+        " AND soa_id<>?",
+        (uid, local_soa),
+    )
+
+    new_soa = soa_bundle._import_soa_bundle(bundle)["soa_id"]
+
+    new_uid = _imported_group_uid(new_soa)
+    assert new_uid != uid
+    assert _concepts(new_uid) == ["C51948"]
+    assert _query("SELECT 1 FROM concept_group WHERE concept_group_uid=?", (uid,)) == []

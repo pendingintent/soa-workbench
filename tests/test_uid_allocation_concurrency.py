@@ -143,3 +143,20 @@ def test_claim_taken_by_another_owner_falls_back_to_a_copy():
 
     assert uid.startswith(PREFIX)
     assert uid != "TransitionRule_1"
+
+
+def test_source_does_not_use_returning():
+    """RETURNING needs SQLite 3.35+, and nothing pins the SQLite that
+    Python links (e.g. Debian bullseye ships 3.34). Allocation must
+    work without it; the race above is covered by the write lock the
+    UPDATE takes before the SELECT reads the new value."""
+    import re
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[1] / "src"
+    offenders = [
+        str(p.relative_to(src))
+        for p in src.rglob("*.py")
+        if re.search(r"\bRETURNING\b", p.read_text(encoding="utf-8"))
+    ]
+    assert offenders == []
