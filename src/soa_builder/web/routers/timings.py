@@ -20,6 +20,7 @@ from ..codelist_config import (
 from ..db import _connect
 from ..schemas import TimingCreate, TimingUpdate, _validate_window_all_or_none
 from ..utils import (
+    KEEP_CURRENT,
     soa_exists,
     get_scheduled_activity_instance,
     get_schedule_timeline,
@@ -34,6 +35,7 @@ logger = logging.getLogger("soa_builder.web.routers.timings")
 templates = Jinja2Templates(
     directory=os.path.join(os.path.dirname(__file__), "..", "templates")
 )
+templates.env.globals["KEEP_CURRENT"] = KEEP_CURRENT
 
 
 def _nz(s: Optional[str]) -> Optional[str]:

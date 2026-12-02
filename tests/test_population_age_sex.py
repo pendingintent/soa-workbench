@@ -248,3 +248,32 @@ def test_population_ui_shows_validation_error():
     assert resp.status_code == 200
     assert "at least one" in resp.text
     assert _population(soa_id)["plannedAge"] is None
+
+
+@pytest.mark.parametrize("raw", ["Infinity", "NaN"])
+def test_planned_age_api_rejects_non_finite_bound(raw):
+    soa_id = _new_soa("Age non-finite API")
+
+    resp = client.put(
+        f"/soa/{soa_id}/population/planned_age",
+        content=f'{{"min_value": 18, "max_value": {raw}, "unit_code": "C29848"}}',
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert resp.status_code == 400
+    assert client.get(f"/soa/{soa_id}/population").status_code == 200
+
+
+@pytest.mark.parametrize("raw", ["inf", "nan"])
+def test_planned_age_ui_rejects_non_finite_bound(raw):
+    soa_id = _new_soa("Age non-finite UI")
+
+    resp = client.post(
+        f"/ui/soa/{soa_id}/population/planned_age",
+        data={"min_value": "18", "max_value": raw, "unit_code": "C29848"},
+    )
+
+    assert resp.status_code == 200
+    assert "must be numbers" in resp.text
+    assert client.get(f"/soa/{soa_id}/population").status_code == 200
+    assert _population(soa_id)["plannedAge"] is None

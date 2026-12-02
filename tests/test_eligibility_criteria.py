@@ -425,3 +425,27 @@ def test_ui_create_shows_validation_error():
 
     assert resp.status_code == 200
     assert "already used" in resp.text
+
+
+def test_ui_row_save_keeps_fields_the_row_does_not_send():
+    """The row form has no description input, so saving it must not
+    clear the description; a label sent blank still clears it."""
+    soa_id = _new_soa("Elig UI keep description")
+    created = _create(soa_id, description="keep me")
+
+    resp = client.post(
+        f"/ui/soa/{soa_id}/eligibility_criteria/{created['id']}/update",
+        data={
+            "identifier": "I1",
+            "name": "INCL01",
+            "label": "",
+            "category_code": "C25532",
+            "text": "Edited text",
+        },
+    )
+
+    assert resp.status_code in (200, 303), resp.text
+    (row,) = client.get(f"/soa/{soa_id}/eligibility_criteria").json()
+    assert row["description"] == "keep me"
+    assert row["label"] is None
+    assert row["text"] == "Edited text"

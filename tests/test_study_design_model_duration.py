@@ -321,3 +321,39 @@ def test_planned_duration_ui_shows_ddf00039_error():
         t for t in build_usdm_schedule_timelines(soa_id) if t["id"] == tl_uid
     )
     assert timeline["plannedDuration"] is None
+
+
+@pytest.mark.parametrize("raw", ["Infinity", "-Infinity", "NaN"])
+def test_planned_duration_api_rejects_non_finite_value(raw):
+    soa_id = _new_soa("Duration non-finite API")
+    tl_id, tl_uid = _timeline(soa_id)
+
+    resp = client.put(
+        _duration_url(soa_id, tl_id),
+        content=f'{{"value": {raw}, "unit_code": "C29844"}}',
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert resp.status_code == 400
+    timeline = next(
+        t for t in build_usdm_schedule_timelines(soa_id) if t["id"] == tl_uid
+    )
+    assert timeline["plannedDuration"] is None
+
+
+@pytest.mark.parametrize("raw", ["inf", "nan", "-inf"])
+def test_planned_duration_ui_rejects_non_finite_value(raw):
+    soa_id = _new_soa("Duration non-finite UI")
+    tl_id, tl_uid = _timeline(soa_id)
+    url = f"/ui/soa/{soa_id}/schedule_timelines/{tl_id}/planned_duration"
+    client.post(url, data={"value": "85", "unit_code": "C29844"})
+
+    saved = client.post(url, data={"value": raw, "unit_code": "C29844"})
+
+    assert saved.status_code == 200
+    assert "must be a number" in saved.text
+    duration = next(
+        t for t in build_usdm_schedule_timelines(soa_id) if t["id"] == tl_uid
+    )["plannedDuration"]
+    assert duration["quantity"]["value"] == 85.0
+    assert client.get(f"/soa/{soa_id}/usdm_json/full").status_code == 200

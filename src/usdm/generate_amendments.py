@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Build USDM StudyAmendment-Output objects for a SOA."""
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from soa_builder.web.db import _connect
-from soa_builder.web.utils import _nz, embed_with_owned_ids
+from soa_builder.web.utils import (
+    _nz,
+    embed_with_owned_ids,
+    get_location_alias_code_uid,
+)
 
 
 def _code_obj(code_uid: str, row: tuple) -> Dict[str, Any]:
@@ -41,15 +45,22 @@ def _code_obj(code_uid: str, row: tuple) -> Dict[str, Any]:
     }
 
 
-def _alias_code_obj(location_code_uid: str, location_code_map: Dict[str, tuple]) -> Any:
-    """Build an AliasCode-Output dict wrapping a code table row, or None."""
+def _alias_code_obj(
+    location_code_uid: str,
+    location_code_map: Dict[str, tuple],
+    alias_uid: Optional[str],
+) -> Any:
+    """Build an AliasCode-Output dict wrapping a code table row, or None.
+
+    alias_uid comes from get_location_alias_code_uid; it is not derived
+    from the Code number, which could repeat another AliasCode id.
+    """
     row = location_code_map.get(location_code_uid)
-    if row is None:
+    if row is None or not alias_uid:
         return None
     _uid, code, code_system, code_system_version, decode = row
-    n = location_code_uid.split("_", 1)[-1]
     return {
-        "id": f"AliasCode_{n}",
+        "id": alias_uid,
         "extensionAttributes": [],
         "standardCode": {
             "id": location_code_uid,
@@ -71,10 +82,15 @@ def _geo_scope_obj(
     code_map: Dict[str, tuple],
     location_code_uid: str = None,
     location_code_map: Dict[str, tuple] = None,
+    location_alias_uids: Dict[str, str] = None,
 ) -> Dict[str, Any]:
     alias = None
     if location_code_uid and location_code_map:
-        alias = _alias_code_obj(location_code_uid, location_code_map)
+        alias = _alias_code_obj(
+            location_code_uid,
+            location_code_map,
+            (location_alias_uids or {}).get(scope_uid),
+        )
     return {
         "id": scope_uid,
         "extensionAttributes": [],
@@ -208,6 +224,12 @@ def build_usdm_amendments(soa_id: int) -> List[Dict[str, Any]]:
         )
         for row in cur.fetchall():
             location_code_map[row[0]] = row
+    # scope_uid -> uid of the AliasCode wrapping its location Code.
+    location_alias_uids: Dict[str, str] = {
+        r[2]: get_location_alias_code_uid(cur, soa_id, r[2], r[4])
+        for r in scope_rows
+        if r[4] in location_code_map
+    }
 
     # Kept open: embedded scope copies get their uids recorded below.
 
@@ -336,7 +358,9 @@ def build_usdm_amendments(soa_id: int) -> List[Dict[str, Any]]:
             )
 
         geo_scopes = [
-            _geo_scope_obj(s[2], s[3], code_map, s[4], location_code_map)
+            _geo_scope_obj(
+                s[2], s[3], code_map, s[4], location_code_map, location_alias_uids
+            )
             for s in scopes_by_amendment.get(amendment_uid, [])
         ]
 
@@ -363,7 +387,14 @@ def build_usdm_amendments(soa_id: int) -> List[Dict[str, Any]]:
                     soa_id,
                     enrollment_uid,
                     "forGeographicScope",
-                    _geo_scope_obj(sr[2], sr[3], code_map, sr[4], location_code_map),
+                    _geo_scope_obj(
+                        sr[2],
+                        sr[3],
+                        code_map,
+                        sr[4],
+                        location_code_map,
+                        location_alias_uids,
+                    ),
                 )
             enrollments.append(
                 {
@@ -411,6 +442,7 @@ def build_usdm_amendments(soa_id: int) -> List[Dict[str, Any]]:
                         code_map,
                         scope_by_uid[s_uid][4],
                         location_code_map,
+                        location_alias_uids,
                     ),
                 )
                 for s_uid in date_scopes_by_date.get(date_uid, [])

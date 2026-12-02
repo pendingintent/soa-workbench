@@ -18,6 +18,7 @@ package's date is stored as the code system version.
 
 import json
 import logging
+import math
 import os
 import sqlite3
 from typing import List, Optional
@@ -273,6 +274,8 @@ def _validate_duration(payload: PlannedDurationIn) -> dict:
         )
     unit_decode = unit_version = None
     if value is not None:
+        if not math.isfinite(value):
+            raise HTTPException(400, "The duration value must be a number")
         if value <= 0:
             raise HTTPException(400, "The duration value must be greater than 0")
         terms, unit_version = _sdtm_terms(DURATION_UNIT_CODELIST)
@@ -490,6 +493,8 @@ def set_planned_age(soa_id: int, payload: PlannedAgeIn) -> dict:
     unit_code = _clean(payload.unit_code)
     if low is None and high is None:
         raise HTTPException(400, "Give at least one of the minimum and maximum age")
+    if any(v is not None and not math.isfinite(v) for v in (low, high)):
+        raise HTTPException(400, "Ages must be numbers, or blank / n/a")
     if any(v is not None and v < 0 for v in (low, high)):
         raise HTTPException(400, "Ages cannot be negative")
     if low is not None and high is not None and low > high:
