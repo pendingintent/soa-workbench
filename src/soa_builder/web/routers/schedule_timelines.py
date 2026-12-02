@@ -29,6 +29,7 @@ from ..utils import (
 from .condition_assignments import list_condition_assignments
 from .decision_instances import list_decision_instances
 from .instances import list_instances
+from ..utils import KEEP_CURRENT
 from .timings import list_timings
 
 
@@ -37,6 +38,8 @@ logger = logging.getLogger("soa_builder.web.routers.schedule_timelines")
 templates = Jinja2Templates(
     directory=os.path.join(os.path.dirname(__file__), "..", "templates")
 )
+# _timings_section.html renders a keep-current option (see timings.py).
+templates.env.globals["KEEP_CURRENT"] = KEEP_CURRENT
 
 
 def _nz(s: Optional[str]) -> Optional[str]:

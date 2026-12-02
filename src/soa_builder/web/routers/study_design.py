@@ -18,6 +18,7 @@ package's date is stored as the code system version.
 
 import json
 import logging
+import math
 import os
 import sqlite3
 from typing import List, Optional
@@ -28,7 +29,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from .. import utils as web_utils
-from ..audit import _record_schedule_timeline_audit
+from ..audit import _record_schedule_timeline_audit, _record_study_design_audit
 from ..codelist_config import (
     AGE_UNIT_CODELIST,
     DURATION_UNIT_CODELIST,
@@ -36,6 +37,7 @@ from ..codelist_config import (
     PLANNED_SEX_CODELIST,
 )
 from ..db import _connect
+from ..services.studies import STUDY_DESIGN_COLUMNS, read_study_design
 from ..utils import soa_exists
 
 logger = logging.getLogger("soa_builder.web.routers.study_design")
@@ -134,17 +136,19 @@ def get_intervention_model(soa_id: int) -> Optional[dict]:
 
 
 def _write_intervention_model(soa_id: int, values: tuple) -> None:
-    conn = _connect()
-    try:
-        conn.execute(
-            "UPDATE soa SET intervention_model_code=?,"
-            " intervention_model_decode=?, intervention_model_version=?"
-            " WHERE id=?",
-            (*values, soa_id),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    _update_soa(
+        soa_id,
+        dict(
+            zip(
+                (
+                    "intervention_model_code",
+                    "intervention_model_decode",
+                    "intervention_model_version",
+                ),
+                values,
+            )
+        ),
+    )
 
 
 def set_intervention_model(soa_id: int, code: str) -> dict:
@@ -273,6 +277,8 @@ def _validate_duration(payload: PlannedDurationIn) -> dict:
         )
     unit_decode = unit_version = None
     if value is not None:
+        if not math.isfinite(value):
+            raise HTTPException(400, "The duration value must be a number")
         if value <= 0:
             raise HTTPException(400, "The duration value must be greater than 0")
         terms, unit_version = _sdtm_terms(DURATION_UNIT_CODELIST)
@@ -448,11 +454,22 @@ def get_population(soa_id: int) -> dict:
 
 
 def _update_soa(soa_id: int, values: dict) -> None:
+    """Write study design fields on the soa row and audit the change
+    in the same transaction."""
+    unknown = set(values) - set(STUDY_DESIGN_COLUMNS)
+    if unknown:
+        raise ValueError(f"Not study design columns: {sorted(unknown)}")
     conn = _connect()
     try:
-        conn.execute(
+        cur = conn.cursor()
+        before = read_study_design(cur, soa_id)
+        cur.execute(
             "UPDATE soa SET " + ", ".join(f"{col}=?" for col in values) + " WHERE id=?",
             (*values.values(), soa_id),
+        )
+        after = read_study_design(cur, soa_id)
+        _record_study_design_audit(
+            soa_id, "update", soa_id, before=before, after=after, cur=cur
         )
         conn.commit()
     finally:
@@ -490,6 +507,8 @@ def set_planned_age(soa_id: int, payload: PlannedAgeIn) -> dict:
     unit_code = _clean(payload.unit_code)
     if low is None and high is None:
         raise HTTPException(400, "Give at least one of the minimum and maximum age")
+    if any(v is not None and not math.isfinite(v) for v in (low, high)):
+        raise HTTPException(400, "Ages must be numbers, or blank / n/a")
     if any(v is not None and v < 0 for v in (low, high)):
         raise HTTPException(400, "Ages cannot be negative")
     if low is not None and high is not None and low > high:

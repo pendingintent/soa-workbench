@@ -291,3 +291,91 @@ def test_new_scopes_and_codes_never_take_a_copy_id():
     fresh = {_next_scope_uid(cur, soa_id), get_next_code_uid(cur, soa_id)}
     conn.close()
     assert not fresh & copies
+
+
+def _scope_with_location(soa_id: int, enrollments: int = 2) -> None:
+    """The shared scope, with a location Code_3, used by a governance
+    date and by `enrollments` subject enrollments."""
+    _amendment_with_shared_scope(soa_id)
+    _exec(
+        "INSERT INTO code (soa_id, code_uid, code, code_system,"
+        " code_system_version, decode) VALUES (?, 'Code_3', 'USA',"
+        " 'ISO 3166 1 alpha3', '2020-08', 'United States')",
+        (soa_id,),
+    )
+    _exec(
+        "UPDATE amendment_geographic_scope SET location_code_uid='Code_3'"
+        " WHERE soa_id=?",
+        (soa_id,),
+    )
+    for n in range(2, enrollments + 1):
+        _exec(
+            "INSERT INTO amendment_subject_enrollment (soa_id, amendment_uid,"
+            " enrollment_uid, name, quantity_value, for_scope_uid) VALUES"
+            " (?, 'StudyAmendment_1', ?, 'e', 10, 'GeographicScope_1')",
+            (soa_id, f"SubjectEnrollment_{n}"),
+        )
+
+
+def test_scope_location_alias_codes_get_unique_ids():
+    soa_id = _new_soa("Shared scope with location")
+    _scope_with_location(soa_id)
+
+    amendments = build_usdm_amendments(soa_id)
+
+    (am,) = amendments
+    own = am["geographicScopes"][0]
+    assert own["code"]["instanceType"] == "AliasCode"
+    assert own["code"]["standardCode"]["id"] == "Code_3"
+    assert own["code"]["standardCode"]["code"] == "USA"
+    dupes = {k: n for k, n in _ids(amendments).items() if n > 1}
+    assert dupes == {}
+    assert build_usdm_amendments(soa_id) == amendments
+
+
+def test_scope_location_alias_code_avoids_stored_alias_codes():
+    """A stored AliasCode_3 (e.g. a biomedical concept's) must not be
+    reused for the AliasCode wrapping location Code_3."""
+    soa_id = _new_soa("Location alias vs stored alias")
+    _scope_with_location(soa_id, enrollments=1)
+    _exec(
+        "INSERT INTO alias_code (soa_id, alias_code_uid, standard_code)"
+        " VALUES (?, 'AliasCode_3', 'Code_1')",
+        (soa_id,),
+    )
+
+    am = build_usdm_amendments(soa_id)[0]
+
+    assert am["geographicScopes"][0]["code"]["id"] != "AliasCode_3"
+
+    from soa_builder.web.utils import get_next_alias_code_uid
+
+    conn = _connect()
+    cur = conn.cursor()
+    fresh = get_next_alias_code_uid(cur, soa_id)
+    conn.close()
+    alias_ids = {
+        k for k in _ids(build_usdm_amendments(soa_id)) if k.startswith("AliasCode_")
+    }
+    assert fresh not in alias_ids
+
+
+def test_visit_without_encounter_uid_does_not_break_encounters(offline_ct):
+    """A legacy visit row with no encounter_uid cannot own an embedded
+    copy (copies are keyed on the owner uid). Its rule is left out,
+    and the other encounters still export."""
+    soa_id = _new_soa("Visit without uid")
+    rule = _rule(soa_id, 1)
+    _visit(soa_id, 1, rule, None)
+    _visit(soa_id, 2, rule, None)
+    _exec(
+        "UPDATE visit SET encounter_uid=NULL WHERE soa_id=? AND name='V2'",
+        (soa_id,),
+    )
+
+    encounters = build_usdm_encounters(soa_id)
+
+    assert len(encounters) == 2
+    by_name = {e["name"]: e for e in encounters}
+    assert by_name["V1"]["transitionStartRule"]["id"] == rule
+    assert by_name["V2"]["transitionStartRule"] is None

@@ -28,6 +28,7 @@ from .capture import (
     _capture_objectives,
     _capture_schedule_timelines,
     _capture_study_cells,
+    _capture_study_design,
     _capture_timings,
 )
 
@@ -203,6 +204,7 @@ def _create_freeze(soa_id: int, version_label: Optional[str]):
     instances = _capture_instances(cur, soa_id)
     decision_instances = _capture_decision_instances(cur, soa_id)
     eligibility_criteria = _capture_eligibility_criteria(cur, soa_id)
+    study_design = _capture_study_design(cur, soa_id)
     bc_surrogates = _capture_bc_surrogates(cur, soa_id)
     biomedical_concepts = _capture_biomedical_concepts(cur, soa_id)
     bc_properties = _capture_bc_properties(cur, soa_id)
@@ -234,6 +236,7 @@ def _create_freeze(soa_id: int, version_label: Optional[str]):
         "instances": instances,
         "decision_instances": decision_instances,
         "eligibility_criteria": eligibility_criteria,
+        "study_design": study_design,
         "bc_surrogates": bc_surrogates,
         "biomedical_concepts": biomedical_concepts,
         "bc_properties": bc_properties,

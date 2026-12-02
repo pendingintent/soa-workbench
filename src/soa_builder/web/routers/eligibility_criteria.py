@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from typing import List, Optional
 
 from fastapi import APIRouter, Form, HTTPException, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
@@ -26,7 +27,12 @@ from .. import utils as web_utils
 from ..audit import _record_eligibility_criterion_audit
 from ..codelist_config import ELIGIBILITY_CATEGORY_CODELIST
 from ..db import _connect
-from ..utils import _max_suffix, _next_uid_from_counter, soa_exists
+from ..utils import (
+    _max_suffix,
+    _next_uid_from_counter,
+    read_form_fields,
+    soa_exists,
+)
 
 logger = logging.getLogger("soa_builder.web.routers.eligibility_criteria")
 
@@ -67,6 +73,17 @@ class EligibilityCriterionPatch(BaseModel):
     text: Optional[str] = None
     label: Optional[str] = None
     description: Optional[str] = None
+
+
+# Fields the UI row form may send; see ui_update_criterion.
+_UI_UPDATE_FIELDS = (
+    "name",
+    "identifier",
+    "category_code",
+    "text",
+    "label",
+    "description",
+)
 
 
 class EligibilityOrderIn(BaseModel):
@@ -220,7 +237,13 @@ def update_criterion(
         )
     if payload.text is not None:
         changes["text"] = _required(payload.text, "Text")
-    if payload.category_code is not None:
+    # The row form always posts the stored category. Only a real change
+    # is checked against the codelist, so edits still save while the
+    # CDISC Library is unreachable.
+    if (
+        payload.category_code is not None
+        and payload.category_code.strip() != before["category_code"]
+    ):
         code, decode, version = _category(payload.category_code)
         changes.update(
             category_code=code, category_decode=decode, category_version=version
@@ -401,36 +424,31 @@ def ui_create_criterion(
 
 
 @router.post("/ui/soa/{soa_id}/eligibility_criteria/{criterion_id}/update")
-def ui_update_criterion(
-    request: Request,
-    soa_id: int,
-    criterion_id: int,
-    name: Optional[str] = Form(None),
-    identifier: Optional[str] = Form(None),
-    category_code: Optional[str] = Form(None),
-    text: Optional[str] = Form(None),
-    label: Optional[str] = Form(None),
-    description: Optional[str] = Form(None),
-):
-    _require_soa(soa_id)
+async def ui_update_criterion(request: Request, soa_id: int, criterion_id: int):
+    """Save one row. Only the fields the row form sends are changed:
+    the row has no description input, so the description is kept,
+    while a label sent blank is cleared."""
+    # _page reads SQLite and may download the SDTM CT package, so
+    # every blocking call runs in the threadpool, not on the loop.
+    await run_in_threadpool(_require_soa, soa_id)
+    fields = await read_form_fields(request, _UI_UPDATE_FIELDS)
     try:
-        update_criterion(
+        await run_in_threadpool(
+            update_criterion,
             soa_id,
             criterion_id,
-            EligibilityCriterionPatch(
-                name=name,
-                identifier=identifier,
-                category_code=category_code,
-                text=text,
-                label=label if label is not None else "",
-                description=description if description is not None else "",
-            ),
+            EligibilityCriterionPatch(**fields),
         )
     except HTTPException as exc:
         if exc.status_code == 404:
             raise
-        return _page(request, soa_id, str(exc.detail))
-    return _back(soa_id)
+        error = str(exc.detail)
+    except sqlite3.Error:
+        logger.exception("Updating eligibility criterion failed")
+        error = "Could not save the criterion"
+    else:
+        return _back(soa_id)
+    return await run_in_threadpool(_page, request, soa_id, error)
 
 
 def _move(soa_id: int, criterion_id: int, step: int) -> None:

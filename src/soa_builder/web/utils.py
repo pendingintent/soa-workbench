@@ -163,6 +163,13 @@ def _nz(s: Optional[str]) -> Optional[str]:
     return s or None
 
 
+# Value of a "keep the current value" <option>. An edit row whose stored
+# value is not among a dropdown's options (its terms could not be
+# loaded, say) selects this option, and read_form_fields drops a field
+# sent with it, so saving the row leaves that value unchanged.
+KEEP_CURRENT = "__keep_current__"
+
+
 async def read_form_fields(request: Any, names: Iterable[str]) -> Dict[str, str]:
     """Return the named fields the posted form actually sent.
 
@@ -172,10 +179,15 @@ async def read_form_fields(request: Any, names: Iterable[str]) -> Dict[str, str]
     ``Form(None)`` choosing a "-- Select ... --" option or blanking a
     field could never clear it. Here a field sent empty comes back as
     ``""`` (the update then stores NULL) and a field not sent is
-    absent from the result (the update leaves it unchanged).
+    absent from the result (the update leaves it unchanged). A field
+    sent as KEEP_CURRENT is treated as not sent.
     """
     form = await request.form()
-    return {name: str(form[name]) for name in names if name in form}
+    return {
+        name: str(form[name])
+        for name in names
+        if name in form and form[name] != KEEP_CURRENT
+    }
 
 
 def get_cdisc_api_key():
@@ -446,24 +458,37 @@ def _next_uid_from_counter(
     hand out a UID that already exists.
     """
     cur.execute(
-        "SELECT next_n FROM uid_counter WHERE soa_id=? AND prefix=?",
+        "SELECT 1 FROM uid_counter WHERE soa_id=? AND prefix=?",
         (soa_id, prefix),
     )
-    row = cur.fetchone()
-    if row is None:
-        n = seed_fn() + 1
+    seed = None
+    if cur.fetchone() is None:
+        seed = seed_fn()
+        # Another connection may create the row first; either way the
+        # UPDATE below then draws from it.
         cur.execute(
-            "INSERT INTO uid_counter (soa_id, prefix, next_n) VALUES (?,?,?)",
-            (soa_id, prefix, n + 1),
+            "INSERT OR IGNORE INTO uid_counter (soa_id, prefix, next_n) VALUES (?,?,?)",
+            (soa_id, prefix, seed + 1),
         )
-        return f"{prefix}{n}"
-    n = row[0]
-    if resync:
-        n = max(n, seed_fn() + 1)
+    elif resync:
+        seed = seed_fn()
+    # Advance first, then read back. The UPDATE takes the write lock,
+    # and the SELECT runs in the same transaction, so no other
+    # connection can advance the counter in between and two
+    # connections never take the same number. Reading first, as a
+    # separate SELECT, could race: Python's sqlite3 runs a SELECT
+    # before the first write in autocommit. (No UPDATE-returning clause:
+    # it needs SQLite 3.35+, and the linked SQLite is not pinned.)
     cur.execute(
-        "UPDATE uid_counter SET next_n=? WHERE soa_id=? AND prefix=?",
-        (n + 1, soa_id, prefix),
+        "UPDATE uid_counter SET next_n = MAX(next_n, ?) + 1"
+        " WHERE soa_id=? AND prefix=?",
+        ((seed + 1) if seed is not None else 0, soa_id, prefix),
     )
+    cur.execute(
+        "SELECT next_n - 1 FROM uid_counter WHERE soa_id=? AND prefix=?",
+        (soa_id, prefix),
+    )
+    (n,) = cur.fetchone()
     return f"{prefix}{n}"
 
 
@@ -1220,6 +1245,31 @@ def get_study_timing_type(codelist_code: str) -> Dict[str, str]:
     return get_ddf_ct_codelist_map_by_submission(codelist_code)
 
 
+def _name_uid_options(rows: Iterable[tuple]) -> Dict[str, str]:
+    """Return {label: uid} for an edit-page dropdown, one entry per uid.
+
+    The label is the name. A name used by more than one row, or a
+    missing name, gets the uid appended so no row is dropped: a row
+    whose uid had no option would render with nothing selected, and
+    saving the row would post the select empty and clear the link.
+    """
+    rows = [(name, str(uid)) for name, uid in rows if uid]
+    counts: Dict[str, int] = {}
+    for name, _uid in rows:
+        if name is not None:
+            counts[str(name)] = counts.get(str(name), 0) + 1
+    options: Dict[str, str] = {}
+    for name, uid in rows:
+        if name is None or str(name) == "":
+            label = uid
+        elif counts[str(name)] > 1:
+            label = f"{name} ({uid})"
+        else:
+            label = str(name)
+        options[label] = uid
+    return options
+
+
 def get_conditions(soa_id: int) -> Dict[str, str]:
     """
     Return a dictionary of {name: condition_assignment_uid} from condition_assignment table
@@ -1237,10 +1287,7 @@ def get_conditions(soa_id: int) -> Dict[str, str]:
     )
     rows = cur.fetchall()
     conn.close()
-    return {
-        str(name): str(condition_assignment_uid)
-        for (name, condition_assignment_uid) in rows
-    }
+    return _name_uid_options(rows)
 
 
 def get_scheduled_activity_instance(soa_id: int) -> Dict[str, str]:
@@ -1265,7 +1312,7 @@ def get_scheduled_activity_instance(soa_id: int) -> Dict[str, str]:
     )
     rows = cur.fetchall()
     conn.close()
-    return {str(name): str(instance_uid) for (name, instance_uid) in rows}
+    return _name_uid_options(rows)
 
 
 def get_schedule_timeline(soa_id: int) -> Dict[str, str]:
@@ -1285,9 +1332,7 @@ def get_schedule_timeline(soa_id: int) -> Dict[str, str]:
     )
     rows = cur.fetchall()
     conn.close()
-    return {
-        str(name): str(schedule_timeline_uid) for (name, schedule_timeline_uid) in rows
-    }
+    return _name_uid_options(rows)
 
 
 def get_encounter_id(soa_id: int) -> Dict[str, str]:
@@ -1300,7 +1345,7 @@ def get_encounter_id(soa_id: int) -> Dict[str, str]:
     )
     rows = cur.fetchall()
     conn.close()
-    return {str(name): str(enc_uid) for (name, enc_uid) in rows if name is not None}
+    return _name_uid_options(rows)
 
 
 def get_epoch_uid(soa_id: int) -> Dict[str, str]:
@@ -1313,7 +1358,7 @@ def get_epoch_uid(soa_id: int) -> Dict[str, str]:
     )
     rows = cur.fetchall()
     conn.close()
-    return {str(name): str(epoch_uid) for (name, epoch_uid) in rows if name is not None}
+    return _name_uid_options(rows)
 
 
 def get_epoch_id(soa_id: int) -> Dict[str, str]:
@@ -2210,6 +2255,38 @@ _EMBEDDED_COPY_ALLOCATORS: Dict[str, Callable[[Any, int], str]] = {
 }
 
 
+def _record_embedded_copy(
+    cur: Any,
+    soa_id: int,
+    owner_uid: str,
+    slot: str,
+    source_uid: str,
+    copy_uid: str,
+) -> Optional[str]:
+    """Record copy_uid for (owner_uid, slot, source_uid) and return the
+    uid now recorded for that key, or None if copy_uid is already held
+    by another key.
+
+    Another export may record the same key or claim the same uid
+    between our lookup and this insert. The insert then does nothing
+    and the uid that export recorded is returned, instead of a UNIQUE
+    error failing this export. A copy_uid drawn from the counter and
+    not used leaves a gap, which is fine: uids are never reused.
+    """
+    cur.execute(
+        "INSERT OR IGNORE INTO embedded_copy_uid"
+        " (soa_id, owner_uid, slot, source_uid, copy_uid) VALUES (?,?,?,?,?)",
+        (soa_id, owner_uid, slot, source_uid, copy_uid),
+    )
+    cur.execute(
+        "SELECT copy_uid FROM embedded_copy_uid"
+        " WHERE soa_id=? AND owner_uid=? AND slot=? AND source_uid=?",
+        (soa_id, owner_uid, slot, source_uid),
+    )
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
 def get_embedded_copy_uid(
     cur: Any,
     soa_id: int,
@@ -2239,26 +2316,68 @@ def get_embedded_copy_uid(
     row = cur.fetchone()
     if row:
         return row[0]
-    copy_uid = None
     if claim:
         cur.execute(
             "SELECT 1 FROM embedded_copy_uid WHERE soa_id=? AND copy_uid=?",
             (soa_id, source_uid),
         )
         if cur.fetchone() is None:
-            copy_uid = source_uid
-    if copy_uid is None:
-        prefix = source_uid.rsplit("_", 1)[0] + "_"
-        allocator = _EMBEDDED_COPY_ALLOCATORS.get(prefix)
-        if allocator is None:
-            raise ValueError(f"No uid allocator for embedded copy {source_uid!r}")
-        copy_uid = allocator(cur, soa_id)
-    cur.execute(
-        "INSERT INTO embedded_copy_uid"
-        " (soa_id, owner_uid, slot, source_uid, copy_uid) VALUES (?,?,?,?,?)",
-        (soa_id, owner_uid, slot, source_uid, copy_uid),
+            recorded = _record_embedded_copy(
+                cur, soa_id, owner_uid, slot, source_uid, source_uid
+            )
+            if recorded:
+                return recorded
+    prefix = source_uid.rsplit("_", 1)[0] + "_"
+    allocator = _EMBEDDED_COPY_ALLOCATORS.get(prefix)
+    if allocator is None:
+        raise ValueError(f"No uid allocator for embedded copy {source_uid!r}")
+    recorded = _record_embedded_copy(
+        cur, soa_id, owner_uid, slot, source_uid, allocator(cur, soa_id)
     )
-    return copy_uid
+    if recorded is None:
+        raise sqlite3.IntegrityError(
+            f"Could not record an embedded copy of {source_uid} under {owner_uid}"
+        )
+    return recorded
+
+
+# embedded_copy_uid slot for the AliasCode wrapping a GeographicScope's
+# location Code; see get_location_alias_code_uid.
+LOCATION_ALIAS_SLOT = "code.AliasCode"
+
+
+def get_location_alias_code_uid(
+    cur: Any, soa_id: int, scope_uid: str, location_code_uid: str
+) -> str:
+    """Return the AliasCode uid wrapping a GeographicScope's location.
+
+    The location is stored as one Code row; USDM wraps it in an
+    AliasCode that has no row of its own. Its uid comes from the
+    AliasCode counter on first export and is kept in embedded_copy_uid
+    (owner scope_uid, slot LOCATION_ALIAS_SLOT), so it never repeats
+    another AliasCode id and stays the same in every export.
+    """
+    cur.execute(
+        "SELECT copy_uid FROM embedded_copy_uid"
+        " WHERE soa_id=? AND owner_uid=? AND slot=? AND source_uid=?",
+        (soa_id, scope_uid, LOCATION_ALIAS_SLOT, location_code_uid),
+    )
+    row = cur.fetchone()
+    if row:
+        return row[0]
+    recorded = _record_embedded_copy(
+        cur,
+        soa_id,
+        scope_uid,
+        LOCATION_ALIAS_SLOT,
+        location_code_uid,
+        get_next_alias_code_uid(cur, soa_id),
+    )
+    if recorded is None:
+        raise sqlite3.IntegrityError(
+            f"Could not record the location AliasCode of {scope_uid}"
+        )
+    return recorded
 
 
 def embed_with_owned_ids(

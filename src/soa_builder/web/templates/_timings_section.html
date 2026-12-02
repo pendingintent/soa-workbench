@@ -142,6 +142,9 @@
       <td>
         <select name="type_submission_value" class="am-select-compact">
           <option value="">(none)</option>
+          {% if t.type and not t.type_submission_value %}
+          <option value="{{ KEEP_CURRENT }}" selected>(current value, not in CT list)</option>
+          {% endif %}
           {% for sv in timing_type_options or [] %}
           <option value="{{ sv }}" {% if t.type_submission_value == sv %}selected{% endif %}>{{ sv }}</option>
           {% endfor %}
@@ -173,6 +176,9 @@
       <td>
         <select name="relative_to_from_submission_value" class="am-select-compact">
           <option value="">(none)</option>
+          {% if t.relative_to_from and not t.relative_to_from_submission_value %}
+          <option value="{{ KEEP_CURRENT }}" selected>(current value, not in CT list)</option>
+          {% endif %}
           {% for sv in relative_to_from_options or [] %}
           <option value="{{ sv }}" {% if t.relative_to_from_submission_value == sv %}selected{% endif %}>{{ sv }}</option>
           {% endfor %}

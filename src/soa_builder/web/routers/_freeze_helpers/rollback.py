@@ -1,5 +1,6 @@
 """_freeze_helpers: rollback (split from _freeze_helpers.py)."""
 
+from ...services.studies import STUDY_DESIGN_COLUMNS
 from ._shared import (
     ACTIVITY_ID_CHILD_TABLES,
     ELEMENT_ID_CHILD_TABLES,
@@ -162,6 +163,23 @@ def _restore_rows(cur, soa_id: int, table: str, rows, enabled: bool) -> int:
         )
         written += 1
     return written
+
+
+def _restore_study_design(cur, soa_id: int, design: Optional[dict]) -> None:
+    """Write the frozen study design fields back to the soa row."""
+    if design is None:
+        return
+    live = _table_columns(cur, "soa")
+    cols = [c for c in STUDY_DESIGN_COLUMNS if c in live]
+    values = [design.get(c) for c in cols]
+    # NOT NULL DEFAULT 0 in the schema
+    if "planned_age_is_approximate" in cols:
+        i = cols.index("planned_age_is_approximate")
+        values[i] = values[i] or 0
+    cur.execute(
+        "UPDATE soa SET " + ", ".join(f"{c}=?" for c in cols) + " WHERE id=?",
+        (*values, soa_id),
+    )
 
 
 def _rollback_freeze(soa_id: int, freeze_id: int) -> dict:
@@ -472,6 +490,9 @@ def _rollback_freeze(soa_id: int, freeze_id: int) -> dict:
     _restore_rows(
         cur, soa_id, "eligibility_criterion", snap_eligibility, restore_eligibility
     )
+    # Freezes taken before study design capture have no study_design
+    # key; their rollback leaves the live design fields alone.
+    _restore_study_design(cur, soa_id, snap.get("study_design"))
     study_cells_written = _restore_rows(
         cur, soa_id, "study_cell", snap_study_cells, restore_study_cells
     )
