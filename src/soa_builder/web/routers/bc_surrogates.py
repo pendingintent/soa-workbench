@@ -8,7 +8,7 @@ from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from ..audit import _record_bc_surrogate_audit
+from ..audit import _record_activity_audit, _record_bc_surrogate_audit
 from ..db import _connect
 from ..schemas import BCSurrogateCreate, BCSurrogateUpdate
 from ..utils import soa_exists
@@ -104,6 +104,150 @@ def list_bc_surrogates(soa_id: int):
 
 
 # ---------------------------------------------------------------------------
+# Shared — link / unlink / delete, each audited in its transaction
+# ---------------------------------------------------------------------------
+
+
+def _activity_uid_or_404(cur, soa_id: int, activity_id: int) -> str:
+    cur.execute(
+        "SELECT activity_uid FROM activity WHERE id=? AND soa_id=?",
+        (activity_id, soa_id),
+    )
+    row = cur.fetchone()
+    if not row:
+        raise HTTPException(404, "Activity not found")
+    return row[0]
+
+
+def _link_surrogate(
+    cur,
+    soa_id: int,
+    activity_id: int,
+    activity_uid: str,
+    surrogate_uid: str,
+    name: Optional[str],
+) -> None:
+    """Link a surrogate to an activity; audit it if a link was added."""
+    cur.execute(
+        "INSERT OR IGNORE INTO activity_surrogate (soa_id, activity_uid,"
+        " surrogate_uid) VALUES (?,?,?)",
+        (soa_id, activity_uid, surrogate_uid),
+    )
+    if cur.rowcount:
+        _record_activity_audit(
+            soa_id,
+            "add_surrogate",
+            activity_id,
+            before=None,
+            after={"surrogate_uid": surrogate_uid, "name": name},
+            cur=cur,
+        )
+
+
+def _unlink_surrogate(
+    cur,
+    soa_id: int,
+    activity_id: int,
+    activity_uid: str,
+    surrogate_uid: str,
+    name: Optional[str],
+) -> None:
+    """Unlink a surrogate from an activity; audit it if a link existed.
+
+    The entry keeps the link's concept_group_uid, so a surrogate a
+    concept group added shows where it came from.
+    """
+    cur.execute(
+        "SELECT concept_group_uid FROM activity_surrogate"
+        " WHERE soa_id=? AND activity_uid=? AND surrogate_uid=?",
+        (soa_id, activity_uid, surrogate_uid),
+    )
+    row = cur.fetchone()
+    if row is None:
+        return
+    cur.execute(
+        "DELETE FROM activity_surrogate"
+        " WHERE soa_id=? AND activity_uid=? AND surrogate_uid=?",
+        (soa_id, activity_uid, surrogate_uid),
+    )
+    _record_activity_audit(
+        soa_id,
+        "remove_surrogate",
+        activity_id,
+        before={
+            "surrogate_uid": surrogate_uid,
+            "name": name,
+            "concept_group_uid": row[0],
+        },
+        after=None,
+        cur=cur,
+    )
+
+
+def _delete_surrogate(cur, soa_id: int, surrogate_id: int) -> None:
+    """Delete a surrogate and its activity links, auditing each.
+
+    Each linked activity gets a remove_surrogate entry, and the
+    surrogate's delete entry lists the activities it was removed
+    from. Raises 404 when the surrogate is not in this study.
+    """
+    cur.execute(
+        "SELECT id, surrogate_uid, name FROM biomedical_concept_surrogate"
+        " WHERE id=? AND soa_id=?",
+        (surrogate_id, soa_id),
+    )
+    row = cur.fetchone()
+    if not row:
+        raise HTTPException(404, "Surrogate not found")
+    surrogate_uid, name = row[1], row[2]
+    cur.execute(
+        "SELECT asr.activity_uid, a.id, asr.concept_group_uid"
+        " FROM activity_surrogate asr LEFT JOIN activity a"
+        " ON a.soa_id=asr.soa_id AND a.activity_uid=asr.activity_uid"
+        " WHERE asr.soa_id=? AND asr.surrogate_uid=? ORDER BY asr.activity_uid",
+        (soa_id, surrogate_uid),
+    )
+    links = cur.fetchall()
+    for _, activity_id, group_uid in links:
+        if activity_id is None:
+            continue  # a link left behind by an activity delete (#444)
+        _record_activity_audit(
+            soa_id,
+            "remove_surrogate",
+            activity_id,
+            before={
+                "surrogate_uid": surrogate_uid,
+                "name": name,
+                "concept_group_uid": group_uid,
+                "reason": "surrogate deleted",
+            },
+            after=None,
+            cur=cur,
+        )
+    cur.execute(
+        "DELETE FROM activity_surrogate WHERE soa_id=? AND surrogate_uid=?",
+        (soa_id, surrogate_uid),
+    )
+    cur.execute(
+        "DELETE FROM biomedical_concept_surrogate WHERE id=? AND soa_id=?",
+        (surrogate_id, soa_id),
+    )
+    _record_bc_surrogate_audit(
+        soa_id,
+        "delete",
+        surrogate_id,
+        before={
+            "id": row[0],
+            "surrogate_uid": surrogate_uid,
+            "name": name,
+            "activity_uids": [link[0] for link in links],
+        },
+        after=None,
+        cur=cur,
+    )
+
+
+# ---------------------------------------------------------------------------
 # API — create
 # ---------------------------------------------------------------------------
 
@@ -119,31 +263,35 @@ def create_bc_surrogate(soa_id: int, payload: BCSurrogateCreate):
         raise HTTPException(400, "Surrogate name required")
 
     conn = _connect()
-    cur = conn.cursor()
-    uid = _next_surrogate_uid(cur, soa_id)
-    cur.execute(
-        "INSERT INTO biomedical_concept_surrogate (soa_id, surrogate_uid, name, label, description, reference) VALUES (?,?,?,?,?,?)",
-        (
-            soa_id,
-            uid,
-            name,
-            _nz(payload.label),
-            _nz(payload.description),
-            _nz(payload.reference),
-        ),
-    )
-    surrogate_id = cur.lastrowid
-    conn.commit()
-    conn.close()
-    after = {
-        "id": surrogate_id,
-        "surrogate_uid": uid,
-        "name": name,
-        "label": _nz(payload.label),
-        "description": _nz(payload.description),
-        "reference": _nz(payload.reference),
-    }
-    _record_bc_surrogate_audit(soa_id, "create", surrogate_id, before=None, after=after)
+    try:
+        cur = conn.cursor()
+        uid = _next_surrogate_uid(cur, soa_id)
+        cur.execute(
+            "INSERT INTO biomedical_concept_surrogate (soa_id, surrogate_uid,"
+            " name, label, description, reference) VALUES (?,?,?,?,?,?)",
+            (
+                soa_id,
+                uid,
+                name,
+                _nz(payload.label),
+                _nz(payload.description),
+                _nz(payload.reference),
+            ),
+        )
+        after = {
+            "id": cur.lastrowid,
+            "surrogate_uid": uid,
+            "name": name,
+            "label": _nz(payload.label),
+            "description": _nz(payload.description),
+            "reference": _nz(payload.reference),
+        }
+        _record_bc_surrogate_audit(
+            soa_id, "create", after["id"], before=None, after=after, cur=cur
+        )
+        conn.commit()
+    finally:
+        conn.close()
     return after
 
 
@@ -161,52 +309,53 @@ def update_bc_surrogate(soa_id: int, surrogate_id: int, payload: BCSurrogateUpda
     if not soa_exists(soa_id):
         raise HTTPException(404, "SOA not found")
     conn = _connect()
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT id, surrogate_uid, name, label, description, reference "
-        "FROM biomedical_concept_surrogate WHERE id=? AND soa_id=?",
-        (surrogate_id, soa_id),
-    )
-    row = cur.fetchone()
-    if not row:
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id, surrogate_uid, name, label, description, reference "
+            "FROM biomedical_concept_surrogate WHERE id=? AND soa_id=?",
+            (surrogate_id, soa_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "Surrogate not found")
+        before = {
+            "id": row[0],
+            "surrogate_uid": row[1],
+            "name": row[2],
+            "label": row[3],
+            "description": row[4],
+            "reference": row[5],
+        }
+
+        def _pick(value, key):
+            return _nz(value) if value is not None else before[key]
+
+        after = {
+            **before,
+            "name": _pick(payload.name, "name"),
+            "label": _pick(payload.label, "label"),
+            "description": _pick(payload.description, "description"),
+            "reference": _pick(payload.reference, "reference"),
+        }
+        cur.execute(
+            "UPDATE biomedical_concept_surrogate SET name=?, label=?,"
+            " description=?, reference=? WHERE id=? AND soa_id=?",
+            (
+                after["name"],
+                after["label"],
+                after["description"],
+                after["reference"],
+                surrogate_id,
+                soa_id,
+            ),
+        )
+        _record_bc_surrogate_audit(
+            soa_id, "update", surrogate_id, before=before, after=after, cur=cur
+        )
+        conn.commit()
+    finally:
         conn.close()
-        raise HTTPException(404, "Surrogate not found")
-    before = {
-        "id": row[0],
-        "surrogate_uid": row[1],
-        "name": row[2],
-        "label": row[3],
-        "description": row[4],
-        "reference": row[5],
-    }
-
-    new_name = _nz(payload.name) if payload.name is not None else before["name"]
-    new_label = _nz(payload.label) if payload.label is not None else before["label"]
-    new_desc = (
-        _nz(payload.description)
-        if payload.description is not None
-        else before["description"]
-    )
-    new_ref = (
-        _nz(payload.reference) if payload.reference is not None else before["reference"]
-    )
-
-    cur.execute(
-        "UPDATE biomedical_concept_surrogate SET name=?, label=?, description=?, reference=? WHERE id=? AND soa_id=?",
-        (new_name, new_label, new_desc, new_ref, surrogate_id, soa_id),
-    )
-    conn.commit()
-    conn.close()
-    after = {
-        **before,
-        "name": new_name,
-        "label": new_label,
-        "description": new_desc,
-        "reference": new_ref,
-    }
-    _record_bc_surrogate_audit(
-        soa_id, "update", surrogate_id, before=before, after=after
-    )
     return after
 
 
@@ -224,36 +373,31 @@ def delete_bc_surrogate(soa_id: int, surrogate_id: int):
     if not soa_exists(soa_id):
         raise HTTPException(404, "SOA not found")
     conn = _connect()
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT id, surrogate_uid, name FROM biomedical_concept_surrogate WHERE id=? AND soa_id=?",
-        (surrogate_id, soa_id),
-    )
-    row = cur.fetchone()
-    if not row:
+    try:
+        _delete_surrogate(conn.cursor(), soa_id, surrogate_id)
+        conn.commit()
+    finally:
+        # Closing without a commit rolls the delete and its audit back.
         conn.close()
-        raise HTTPException(404, "Surrogate not found")
-    before = {"id": row[0], "surrogate_uid": row[1], "name": row[2]}
-    # Remove activity links first
-    cur.execute(
-        "DELETE FROM activity_surrogate WHERE soa_id=? AND surrogate_uid=?",
-        (soa_id, row[1]),
-    )
-    cur.execute(
-        "DELETE FROM biomedical_concept_surrogate WHERE id=? AND soa_id=?",
-        (surrogate_id, soa_id),
-    )
-    conn.commit()
-    conn.close()
-    _record_bc_surrogate_audit(
-        soa_id, "delete", surrogate_id, before=before, after=None
-    )
     return {"deleted": True, "id": surrogate_id}
 
 
 # ---------------------------------------------------------------------------
 # API — link / unlink surrogate ↔ activity
 # ---------------------------------------------------------------------------
+
+
+def _surrogate_by_id_or_404(cur, soa_id: int, surrogate_id: int) -> tuple:
+    """(surrogate_uid, name) of a surrogate in this study, or 404."""
+    cur.execute(
+        "SELECT surrogate_uid, name FROM biomedical_concept_surrogate"
+        " WHERE id=? AND soa_id=?",
+        (surrogate_id, soa_id),
+    )
+    row = cur.fetchone()
+    if not row:
+        raise HTTPException(404, "Surrogate not found")
+    return row
 
 
 @router.post(
@@ -265,33 +409,14 @@ def link_surrogate_to_activity(soa_id: int, activity_id: int, surrogate_id: int)
     if not soa_exists(soa_id):
         raise HTTPException(404, "SOA not found")
     conn = _connect()
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT activity_uid FROM activity WHERE id=? AND soa_id=?",
-        (activity_id, soa_id),
-    )
-    act_row = cur.fetchone()
-    if not act_row:
+    try:
+        cur = conn.cursor()
+        activity_uid = _activity_uid_or_404(cur, soa_id, activity_id)
+        surrogate_uid, name = _surrogate_by_id_or_404(cur, soa_id, surrogate_id)
+        _link_surrogate(cur, soa_id, activity_id, activity_uid, surrogate_uid, name)
+        conn.commit()
+    finally:
         conn.close()
-        raise HTTPException(404, "Activity not found")
-    activity_uid = act_row[0]
-
-    cur.execute(
-        "SELECT surrogate_uid FROM biomedical_concept_surrogate WHERE id=? AND soa_id=?",
-        (surrogate_id, soa_id),
-    )
-    sur_row = cur.fetchone()
-    if not sur_row:
-        conn.close()
-        raise HTTPException(404, "Surrogate not found")
-    surrogate_uid = sur_row[0]
-
-    cur.execute(
-        "INSERT OR IGNORE INTO activity_surrogate (soa_id, activity_uid, surrogate_uid) VALUES (?,?,?)",
-        (soa_id, activity_uid, surrogate_uid),
-    )
-    conn.commit()
-    conn.close()
     return {
         "linked": True,
         "activity_uid": activity_uid,
@@ -308,33 +433,14 @@ def unlink_surrogate_from_activity(soa_id: int, activity_id: int, surrogate_id: 
     if not soa_exists(soa_id):
         raise HTTPException(404, "SOA not found")
     conn = _connect()
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT activity_uid FROM activity WHERE id=? AND soa_id=?",
-        (activity_id, soa_id),
-    )
-    act_row = cur.fetchone()
-    if not act_row:
+    try:
+        cur = conn.cursor()
+        activity_uid = _activity_uid_or_404(cur, soa_id, activity_id)
+        surrogate_uid, name = _surrogate_by_id_or_404(cur, soa_id, surrogate_id)
+        _unlink_surrogate(cur, soa_id, activity_id, activity_uid, surrogate_uid, name)
+        conn.commit()
+    finally:
         conn.close()
-        raise HTTPException(404, "Activity not found")
-    activity_uid = act_row[0]
-
-    cur.execute(
-        "SELECT surrogate_uid FROM biomedical_concept_surrogate WHERE id=? AND soa_id=?",
-        (surrogate_id, soa_id),
-    )
-    sur_row = cur.fetchone()
-    if not sur_row:
-        conn.close()
-        raise HTTPException(404, "Surrogate not found")
-    surrogate_uid = sur_row[0]
-
-    cur.execute(
-        "DELETE FROM activity_surrogate WHERE soa_id=? AND activity_uid=? AND surrogate_uid=?",
-        (soa_id, activity_uid, surrogate_uid),
-    )
-    conn.commit()
-    conn.close()
     return {
         "unlinked": True,
         "activity_uid": activity_uid,
@@ -363,28 +469,31 @@ def ui_create_bc_surrogate(
         raise HTTPException(400, "Surrogate name required")
 
     conn = _connect()
-    cur = conn.cursor()
-    uid = _next_surrogate_uid(cur, soa_id)
-    cur.execute(
-        "INSERT INTO biomedical_concept_surrogate (soa_id, surrogate_uid, name, label, description, reference) VALUES (?,?,?,?,?,?)",
-        (soa_id, uid, name, _nz(label), _nz(description), _nz(reference)),
-    )
-    surrogate_id = cur.lastrowid
-    conn.commit()
-    conn.close()
-    _record_bc_surrogate_audit(
-        soa_id,
-        "create",
-        surrogate_id,
-        before=None,
-        after={
-            "surrogate_uid": uid,
-            "name": name,
-            "label": _nz(label),
-            "description": _nz(description),
-            "reference": _nz(reference),
-        },
-    )
+    try:
+        cur = conn.cursor()
+        uid = _next_surrogate_uid(cur, soa_id)
+        cur.execute(
+            "INSERT INTO biomedical_concept_surrogate (soa_id, surrogate_uid,"
+            " name, label, description, reference) VALUES (?,?,?,?,?,?)",
+            (soa_id, uid, name, _nz(label), _nz(description), _nz(reference)),
+        )
+        _record_bc_surrogate_audit(
+            soa_id,
+            "create",
+            cur.lastrowid,
+            before=None,
+            after={
+                "surrogate_uid": uid,
+                "name": name,
+                "label": _nz(label),
+                "description": _nz(description),
+                "reference": _nz(reference),
+            },
+            cur=cur,
+        )
+        conn.commit()
+    finally:
+        conn.close()
     return RedirectResponse(f"/ui/soa/{int(soa_id)}/activities", status_code=303)
 
 
@@ -403,45 +512,49 @@ def ui_update_bc_surrogate(
     if not soa_exists(soa_id):
         raise HTTPException(404, "SOA not found")
     conn = _connect()
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT id, surrogate_uid, name, label, description, reference "
-        "FROM biomedical_concept_surrogate WHERE id=? AND soa_id=?",
-        (surrogate_id, soa_id),
-    )
-    row = cur.fetchone()
-    if not row:
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id, surrogate_uid, name, label, description, reference "
+            "FROM biomedical_concept_surrogate WHERE id=? AND soa_id=?",
+            (surrogate_id, soa_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "Surrogate not found")
+        before = {
+            "id": row[0],
+            "surrogate_uid": row[1],
+            "name": row[2],
+            "label": row[3],
+            "description": row[4],
+            "reference": row[5],
+        }
+        after = {
+            **before,
+            "name": name.strip() or before["name"],
+            "label": _nz(label),
+            "description": _nz(description),
+            "reference": _nz(reference),
+        }
+        cur.execute(
+            "UPDATE biomedical_concept_surrogate SET name=?, label=?,"
+            " description=?, reference=? WHERE id=? AND soa_id=?",
+            (
+                after["name"],
+                after["label"],
+                after["description"],
+                after["reference"],
+                surrogate_id,
+                soa_id,
+            ),
+        )
+        _record_bc_surrogate_audit(
+            soa_id, "update", surrogate_id, before=before, after=after, cur=cur
+        )
+        conn.commit()
+    finally:
         conn.close()
-        raise HTTPException(404, "Surrogate not found")
-    before = {
-        "id": row[0],
-        "surrogate_uid": row[1],
-        "name": row[2],
-        "label": row[3],
-        "description": row[4],
-        "reference": row[5],
-    }
-
-    new_name = name.strip() or before["name"]
-    new_label = _nz(label)
-    new_desc = _nz(description)
-    new_ref = _nz(reference)
-    cur.execute(
-        "UPDATE biomedical_concept_surrogate SET name=?, label=?, description=?, reference=? WHERE id=? AND soa_id=?",
-        (new_name, new_label, new_desc, new_ref, surrogate_id, soa_id),
-    )
-    conn.commit()
-    conn.close()
-    after = {
-        **before,
-        "name": new_name,
-        "label": new_label,
-        "description": new_desc,
-        "reference": new_ref,
-    }
-    _record_bc_surrogate_audit(
-        soa_id, "update", surrogate_id, before=before, after=after
-    )
     return RedirectResponse(f"/ui/soa/{int(soa_id)}/activities", status_code=303)
 
 
@@ -452,29 +565,12 @@ def ui_delete_bc_surrogate(request: Request, soa_id: int, surrogate_id: int):
     if not soa_exists(soa_id):
         raise HTTPException(404, "SOA not found")
     conn = _connect()
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT id, surrogate_uid, name FROM biomedical_concept_surrogate WHERE id=? AND soa_id=?",
-        (surrogate_id, soa_id),
-    )
-    row = cur.fetchone()
-    if not row:
+    try:
+        _delete_surrogate(conn.cursor(), soa_id, surrogate_id)
+        conn.commit()
+    finally:
+        # Closing without a commit rolls the delete and its audit back.
         conn.close()
-        raise HTTPException(404, "Surrogate not found")
-    before = {"id": row[0], "surrogate_uid": row[1], "name": row[2]}
-    cur.execute(
-        "DELETE FROM activity_surrogate WHERE soa_id=? AND surrogate_uid=?",
-        (soa_id, row[1]),
-    )
-    cur.execute(
-        "DELETE FROM biomedical_concept_surrogate WHERE id=? AND soa_id=?",
-        (surrogate_id, soa_id),
-    )
-    conn.commit()
-    conn.close()
-    _record_bc_surrogate_audit(
-        soa_id, "delete", surrogate_id, before=before, after=None
-    )
     return RedirectResponse(f"/ui/soa/{int(soa_id)}/activities", status_code=303)
 
 
@@ -676,31 +772,21 @@ def ui_add_surrogate_to_activity(
     if not soa_exists(soa_id):
         raise HTTPException(404, "SOA not found")
     conn = _connect()
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT activity_uid FROM activity WHERE id=? AND soa_id=?",
-        (activity_id, soa_id),
-    )
-    act_row = cur.fetchone()
-    if not act_row:
+    try:
+        cur = conn.cursor()
+        activity_uid = _activity_uid_or_404(cur, soa_id, activity_id)
+        cur.execute(
+            "SELECT name FROM biomedical_concept_surrogate"
+            " WHERE surrogate_uid=? AND soa_id=?",
+            (surrogate_uid, soa_id),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "Surrogate not found")
+        _link_surrogate(cur, soa_id, activity_id, activity_uid, surrogate_uid, row[0])
+        conn.commit()
+    finally:
         conn.close()
-        raise HTTPException(404, "Activity not found")
-    activity_uid = act_row[0]
-
-    cur.execute(
-        "SELECT id FROM biomedical_concept_surrogate WHERE surrogate_uid=? AND soa_id=?",
-        (surrogate_uid, soa_id),
-    )
-    if not cur.fetchone():
-        conn.close()
-        raise HTTPException(404, "Surrogate not found")
-
-    cur.execute(
-        "INSERT OR IGNORE INTO activity_surrogate (soa_id, activity_uid, surrogate_uid) VALUES (?,?,?)",
-        (soa_id, activity_uid, surrogate_uid),
-    )
-    conn.commit()
-    conn.close()
     return _render_concepts_cell(request, soa_id, activity_id)
 
 
@@ -717,21 +803,24 @@ def ui_remove_surrogate_from_activity(
     if not soa_exists(soa_id):
         raise HTTPException(404, "SOA not found")
     conn = _connect()
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT activity_uid FROM activity WHERE id=? AND soa_id=?",
-        (activity_id, soa_id),
-    )
-    act_row = cur.fetchone()
-    if not act_row:
+    try:
+        cur = conn.cursor()
+        activity_uid = _activity_uid_or_404(cur, soa_id, activity_id)
+        cur.execute(
+            "SELECT name FROM biomedical_concept_surrogate"
+            " WHERE surrogate_uid=? AND soa_id=?",
+            (surrogate_uid, soa_id),
+        )
+        row = cur.fetchone()
+        _unlink_surrogate(
+            cur,
+            soa_id,
+            activity_id,
+            activity_uid,
+            surrogate_uid,
+            row[0] if row else None,
+        )
+        conn.commit()
+    finally:
         conn.close()
-        raise HTTPException(404, "Activity not found")
-    activity_uid = act_row[0]
-
-    cur.execute(
-        "DELETE FROM activity_surrogate WHERE soa_id=? AND activity_uid=? AND surrogate_uid=?",
-        (soa_id, activity_uid, surrogate_uid),
-    )
-    conn.commit()
-    conn.close()
     return _render_concepts_cell(request, soa_id, activity_id)
