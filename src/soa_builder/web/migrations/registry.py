@@ -27,6 +27,7 @@ from .m0119_dedupe_extension_attribute_uids import (
 from .m0120_embedded_copy_uid import m0120_embedded_copy_uid
 from .m0121_sponsor_role_from_org_type import m0121_sponsor_role_from_org_type
 from .m0122_study_design_audit import m0122_study_design_audit
+from .m0123_global_uid_counter import m0123_global_uid_counter
 from .legacy_amendments import (
     _migrate_add_amendment_geographic_scope_audit_table,
     _migrate_add_amendment_geographic_scope_table,
@@ -391,6 +392,7 @@ MIGRATIONS = (
     ("m0120_embedded_copy_uid", m0120_embedded_copy_uid),
     ("m0121_sponsor_role_from_org_type", m0121_sponsor_role_from_org_type),
     ("m0122_study_design_audit", m0122_study_design_audit),
+    ("m0123_global_uid_counter", m0123_global_uid_counter),
 )
 
 # name -> why it must keep running on every boot

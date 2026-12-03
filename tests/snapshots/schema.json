@@ -3378,6 +3378,32 @@
   ],
   "indexes": {}
  },
+ "global_uid_counter": {
+  "columns": [
+   {
+    "default": null,
+    "name": "prefix",
+    "notnull": 1,
+    "pk": 1,
+    "type": "TEXT"
+   },
+   {
+    "default": null,
+    "name": "next_n",
+    "notnull": 1,
+    "pk": 0,
+    "type": "INTEGER"
+   }
+  ],
+  "indexes": {
+   "sqlite_autoindex_global_uid_counter_1": {
+    "columns": [
+     "prefix"
+    ],
+    "unique": 1
+   }
+  }
+ },
  "governance_date_geographic_scope": {
   "columns": [
    {

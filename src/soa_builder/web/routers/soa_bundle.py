@@ -294,8 +294,9 @@ def _group_uid_is_referenced(cur, uid: str) -> bool:
 def _fresh_group_uid(cur) -> str:
     """Next ConceptGroup_N that no group has and no study row uses.
 
-    _next_group_uid only looks at existing groups, so on its own it can
-    return the uid of a deleted group that study rows still refer to.
+    _next_group_uid already skips every number the tables in
+    utils.CONCEPT_GROUP_UID_TABLES use (issue #437). The loop is a
+    backstop in case a reference table is added here but not there.
     """
     uid = _next_group_uid(cur)
     prefix, _, number = uid.rpartition("_")

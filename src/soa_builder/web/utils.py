@@ -544,6 +544,82 @@ def reserve_uid_floor(
         )
 
 
+def _sync_global_uid_counter(cur: Any, prefix: str, seed: int) -> None:
+    """Make sure global_uid_counter for prefix is past seed.
+
+    Never lowers the counter. The INSERT takes the write lock, so the
+    caller's next read of the counter sees every other connection's
+    committed draws.
+    """
+    cur.execute(
+        "INSERT OR IGNORE INTO global_uid_counter (prefix, next_n) VALUES (?,?)",
+        (prefix, seed + 1),
+    )
+    cur.execute(
+        "UPDATE global_uid_counter SET next_n = MAX(next_n, ?) WHERE prefix=?",
+        (seed + 1, prefix),
+    )
+
+
+def _next_global_uid(cur: Any, prefix: str, seed: int) -> str:
+    """Return the next `{prefix}{N}` from global_uid_counter, past seed.
+
+    For uids numbered across the workbench rather than per study. Like
+    _next_uid_from_counter, it advances and then reads back in one
+    transaction, so two connections never take the same number.
+    """
+    _sync_global_uid_counter(cur, prefix, seed)
+    cur.execute(
+        "UPDATE global_uid_counter SET next_n = next_n + 1 WHERE prefix=?",
+        (prefix,),
+    )
+    cur.execute("SELECT next_n - 1 FROM global_uid_counter WHERE prefix=?", (prefix,))
+    (n,) = cur.fetchone()
+    return f"{prefix}{n}"
+
+
+CONCEPT_GROUP_UID_PREFIX = "ConceptGroup_"
+# Every table that holds a concept group uid. Study rows point at a
+# group by uid, so a number any of them uses is never issued.
+CONCEPT_GROUP_UID_TABLES = (
+    "concept_group",
+    "activity_concept",
+    "activity_surrogate",
+    "biomedical_concept_surrogate",
+    "activity_grouping_extension",
+)
+
+
+def _concept_group_uid_seed(cur: Any) -> int:
+    best = 0
+    for table in CONCEPT_GROUP_UID_TABLES:
+        cur.execute(
+            f"SELECT DISTINCT concept_group_uid FROM {table}"
+            " WHERE concept_group_uid LIKE 'ConceptGroup_%'"
+        )
+        best = max(best, _max_numeric_suffix(cur.fetchall(), CONCEPT_GROUP_UID_PREFIX))
+    return best
+
+
+def get_next_concept_group_uid(cur: Any) -> str:
+    """Next custom ConceptGroup_N, never reusing a number (issue #437).
+
+    The counter is workbench-wide, since groups have no soa_id. Each
+    call also skips past every number a group or a study row uses, so
+    uids brought in by a bundle import, or left behind by a delete
+    before this counter existed, are never issued again.
+    """
+    return _next_global_uid(cur, CONCEPT_GROUP_UID_PREFIX, _concept_group_uid_seed(cur))
+
+
+def reserve_concept_group_uid(cur: Any, uid: str) -> None:
+    """Keep uid from being issued again. Call before deleting a group."""
+    floor = _max_numeric_suffix([(uid,)], CONCEPT_GROUP_UID_PREFIX)
+    _sync_global_uid_counter(
+        cur, CONCEPT_GROUP_UID_PREFIX, max(floor, _concept_group_uid_seed(cur))
+    )
+
+
 ENCOUNTER_UID_PREFIX = "Encounter_"
 INSTANCE_UID_PREFIX = "ScheduledActivityInstance_"
 
