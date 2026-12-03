@@ -1,4 +1,5 @@
 from ..errors import REMOTE_PAYLOAD_ERRORS
+import json
 import sqlite3
 import logging
 import os
@@ -12,6 +13,11 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
+from ..audit import (
+    _record_activity_audit,
+    _record_bc_surrogate_audit,
+    _record_concept_group_audit,
+)
 from ..db import _connect
 from ..utils import (
     get_next_concept_group_uid,
@@ -45,18 +51,270 @@ def _next_group_uid(cur) -> str:
     return get_next_concept_group_uid(cur)
 
 
+def _group_state(cur, uid: str) -> Optional[dict]:
+    """The group's fields, concept codes and member surrogates, for
+    the audit trail. None when no group has this uid."""
+    cur.execute(
+        "SELECT name, label, description FROM concept_group WHERE concept_group_uid=?",
+        (uid,),
+    )
+    row = cur.fetchone()
+    if not row:
+        return None
+    cur.execute(
+        "SELECT concept_code FROM concept_group_concept"
+        " WHERE concept_group_uid=? ORDER BY concept_code",
+        (uid,),
+    )
+    concepts = [r[0] for r in cur.fetchall()]
+    cur.execute(
+        "SELECT soa_id, surrogate_uid FROM biomedical_concept_surrogate"
+        " WHERE concept_group_uid=? ORDER BY soa_id, surrogate_uid",
+        (uid,),
+    )
+    surrogates = [{"soa_id": s, "surrogate_uid": u} for s, u in cur.fetchall()]
+    return {
+        "concept_group_uid": uid,
+        "name": row[0],
+        "label": row[1],
+        "description": row[2],
+        "concepts": concepts,
+        "surrogates": surrogates,
+    }
+
+
+def _audit_group_change(
+    cur, action: str, group_id: int, uid: str, before: Optional[dict]
+) -> None:
+    """Record action in concept_group_audit if the group changed."""
+    after = _group_state(cur, uid)
+    if after != before:
+        _record_concept_group_audit(action, group_id, uid, before, after, cur=cur)
+
+
+def _group_name(cur, uid: str) -> Optional[str]:
+    cur.execute("SELECT name FROM concept_group WHERE concept_group_uid=?", (uid,))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def _activity_group_usage(
+    cur, uid: str, soa_id: Optional[int] = None, activity_id: Optional[int] = None
+) -> dict:
+    """What the group put on each activity.
+
+    Returns {(soa_id, activity_id): {"concept_codes": set,
+    "surrogate_uids": set}}, across all studies or for one activity.
+    """
+    scope, params = "", [uid]
+    if soa_id is not None:
+        scope, params = " AND a.soa_id=? AND a.id=?", [uid, soa_id, activity_id]
+    usage: dict = {}
+
+    def _entry(key):
+        return usage.setdefault(key, {"concept_codes": set(), "surrogate_uids": set()})
+
+    cur.execute(
+        "SELECT a.soa_id, a.id, ac.concept_code FROM activity_concept ac"
+        " JOIN activity a ON a.id=ac.activity_id AND a.soa_id=ac.soa_id"
+        f" WHERE ac.concept_group_uid=?{scope}",
+        params,
+    )
+    for row_soa, row_activity, code in cur.fetchall():
+        _entry((row_soa, row_activity))["concept_codes"].add(code)
+    cur.execute(
+        "SELECT a.soa_id, a.id, s.surrogate_uid FROM activity_surrogate s"
+        " JOIN activity a ON a.activity_uid=s.activity_uid AND a.soa_id=s.soa_id"
+        f" WHERE s.concept_group_uid=?{scope}",
+        params,
+    )
+    for row_soa, row_activity, surrogate_uid in cur.fetchall():
+        _entry((row_soa, row_activity))["surrogate_uids"].add(surrogate_uid)
+    return usage
+
+
+_NO_USAGE = {"concept_codes": set(), "surrogate_uids": set()}
+
+
+def _group_change(uid: str, name: Optional[str], codes, surrogates, **extra) -> dict:
+    """before/after for an add_ or remove_concept_group activity entry."""
+    return {
+        "concept_group_uid": uid,
+        "name": name,
+        "concept_codes": sorted(codes),
+        "surrogate_uids": sorted(surrogates),
+        **extra,
+    }
+
+
+def _add_group_to_activity(
+    cur, soa_id: int, activity_id: int, activity_uid: str, uid: str
+) -> int:
+    """Expand the group onto the activity and audit what it added."""
+    key = (soa_id, activity_id)
+    before = _activity_group_usage(cur, uid, soa_id, activity_id).get(key, _NO_USAGE)
+    added = _expand_group_to_activity(cur, soa_id, activity_id, activity_uid, uid)
+    after = _activity_group_usage(cur, uid, soa_id, activity_id).get(key, _NO_USAGE)
+    codes = after["concept_codes"] - before["concept_codes"]
+    surrogates = after["surrogate_uids"] - before["surrogate_uids"]
+    if codes or surrogates:
+        _record_activity_audit(
+            soa_id,
+            "add_concept_group",
+            activity_id,
+            before=None,
+            after=_group_change(uid, _group_name(cur, uid), codes, surrogates),
+            cur=cur,
+        )
+    return added
+
+
+def _remove_group_from_activity(
+    cur, soa_id: int, activity_id: int, activity_uid: str, uid: str
+) -> None:
+    """Remove the group's concepts and surrogates from the activity,
+    and audit what was removed."""
+    from ..services.concepts import _delete_activity_concepts
+
+    usage = _activity_group_usage(cur, uid, soa_id, activity_id).get(
+        (soa_id, activity_id)
+    )
+    _delete_activity_concepts(
+        cur,
+        "activity_id=? AND soa_id=? AND concept_group_uid=?",
+        (activity_id, soa_id, uid),
+    )
+    cur.execute(
+        "DELETE FROM activity_surrogate "
+        "WHERE activity_uid=? AND soa_id=? AND concept_group_uid=?",
+        (activity_uid, soa_id, uid),
+    )
+    if usage:
+        _record_activity_audit(
+            soa_id,
+            "remove_concept_group",
+            activity_id,
+            before=_group_change(
+                uid,
+                _group_name(cur, uid),
+                usage["concept_codes"],
+                usage["surrogate_uids"],
+            ),
+            after=None,
+            cur=cur,
+        )
+
+
+def _audit_group_delete(cur, group_id: int, uid: str) -> None:
+    """Audit, in every study, what deleting the group will change.
+
+    Call before anything is deleted. One remove_concept_group entry
+    per affected activity, one surrogate update per member surrogate,
+    and the group's own delete entry naming the studies it changed.
+    """
+    state = _group_state(cur, uid)
+    name = state["name"] if state else None
+    usage = _activity_group_usage(cur, uid)
+    for (soa_id, activity_id), entry in sorted(usage.items()):
+        _record_activity_audit(
+            soa_id,
+            "remove_concept_group",
+            activity_id,
+            before=_group_change(
+                uid,
+                name,
+                entry["concept_codes"],
+                entry["surrogate_uids"],
+                reason="concept group deleted",
+            ),
+            after=None,
+            cur=cur,
+        )
+    cur.execute(
+        "SELECT id, soa_id, surrogate_uid, name FROM biomedical_concept_surrogate"
+        " WHERE concept_group_uid=? ORDER BY id",
+        (uid,),
+    )
+    members = cur.fetchall()
+    for surrogate_id, soa_id, surrogate_uid, surrogate_name in members:
+        row = {
+            "id": surrogate_id,
+            "surrogate_uid": surrogate_uid,
+            "name": surrogate_name,
+        }
+        _record_bc_surrogate_audit(
+            soa_id,
+            "update",
+            surrogate_id,
+            before={**row, "concept_group_uid": uid},
+            after={**row, "concept_group_uid": None},
+            cur=cur,
+        )
+    affected = sorted({soa_id for soa_id, _ in usage} | {m[1] for m in members})
+    _record_concept_group_audit(
+        "delete",
+        group_id,
+        uid,
+        before={**(state or {}), "affected_soa_ids": affected},
+        after=None,
+        cur=cur,
+    )
+
+
+def _plural(count: int, singular: str, plural: str) -> str:
+    return f"{count} {singular if count == 1 else plural}"
+
+
+def _delete_warning(cur, name: str, uid: str, surrogate_count: int) -> str:
+    """The confirm text for deleting a group: which studies it changes."""
+    usage = _activity_group_usage(cur, uid)
+    soa_ids = sorted({soa_id for soa_id, _ in usage})
+    if not usage and not surrogate_count:
+        return f"Delete group '{name}'? No study uses it."
+    if usage:
+        placeholders = ",".join("?" * len(soa_ids))
+        cur.execute(
+            f"SELECT name FROM soa WHERE id IN ({placeholders}) ORDER BY id", soa_ids
+        )
+        studies = ", ".join(r[0] or "" for r in cur.fetchall())
+        used = (
+            f"It is used by {_plural(len(usage), 'activity', 'activities')}"
+            f" in {_plural(len(soa_ids), 'study', 'studies')} ({studies})"
+        )
+    else:
+        used = "It is not used by any activity"
+    if surrogate_count:
+        members = "a member" if surrogate_count == 1 else "members"
+        used += (
+            f" and has {_plural(surrogate_count, 'surrogate', 'surrogates')}"
+            f" as {members}"
+        )
+    effects = []
+    if usage:
+        target = "that activity" if len(usage) == 1 else "those activities"
+        effects.append(f"removes its concepts and surrogates from {target}")
+    if surrogate_count:
+        effects.append("takes its surrogates out of the group")
+    return (
+        f"Delete group '{name}'? {used}. Deleting it {' and '.join(effects)}."
+        " This cannot be undone."
+    )
+
+
 def _delete_group(cur, group_id: int, uid: str) -> None:
     """Delete a custom group and every study reference to it.
 
-    The uid is reserved first, so it is never issued again. In every
-    study, the group's activity concepts and the surrogates it added
-    to activities are removed, its surrogates leave the group, and its
+    The uid is reserved first, so it is never issued again, and every
+    change is audited before it is made (issue #441). In every study,
+    the group's activity concepts and the surrogates it added to
+    activities are removed, its surrogates leave the group, and its
     grouping extensions are dropped. Nothing is left pointing at the
     uid.
     """
     from ..services.concepts import _delete_activity_concepts
 
     reserve_concept_group_uid(cur, uid)
+    _audit_group_delete(cur, group_id, uid)
     cur.execute("DELETE FROM concept_group_concept WHERE concept_group_uid=?", (uid,))
     _delete_activity_concepts(cur, "concept_group_uid=?", (uid,))
     cur.execute("DELETE FROM activity_surrogate WHERE concept_group_uid=?", (uid,))
@@ -251,6 +509,7 @@ def create_concept_group(payload: ConceptGroupCreate):
         (uid, name, _nz(payload.label), _nz(payload.description)),
     )
     group_id = cur.lastrowid
+    _audit_group_change(cur, "create", group_id, uid, None)
     conn.commit()
     conn.close()
     return {
@@ -294,10 +553,12 @@ def update_concept_group(group_id: int, payload: ConceptGroupUpdate):
     new_name = _nz(payload.name) if payload.name is not None else row[2]
     new_label = _nz(payload.label) if payload.label is not None else row[3]
     new_desc = _nz(payload.description) if payload.description is not None else row[4]
+    before = _group_state(cur, row[1])
     cur.execute(
         "UPDATE concept_group SET name=?, label=?, description=? WHERE id=?",
         (new_name, new_label, new_desc, group_id),
     )
+    _audit_group_change(cur, "update", group_id, row[1], before)
     conn.commit()
     conn.close()
     return {
@@ -321,12 +582,55 @@ def update_concept_group(group_id: int, payload: ConceptGroupUpdate):
 )
 def delete_concept_group(group_id: int):
     conn = _connect()
-    cur = conn.cursor()
-    row = _fetch_group_row(cur, group_id, require_custom=True)
-    _delete_group(cur, group_id, row[1])
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        row = _fetch_group_row(cur, group_id, require_custom=True)
+        _delete_group(cur, group_id, row[1])
+        conn.commit()
+    finally:
+        # Closing without a commit rolls the delete and its audit back.
+        conn.close()
     return {"deleted": True, "id": group_id}
+
+
+@router.get(
+    "/concept-groups/{group_id}/audit",
+    response_class=JSONResponse,
+    response_model=None,
+)
+def list_concept_group_audit(group_id: int):
+    """A group's change history, newest first (issue #441).
+
+    Still available after the group is deleted.
+    """
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id, concept_group_id, concept_group_uid, action,"
+            " before_json, after_json, performed_at FROM concept_group_audit"
+            " WHERE concept_group_id=? ORDER BY id DESC",
+            (group_id,),
+        )
+        rows = cur.fetchall()
+        if not rows:
+            cur.execute("SELECT 1 FROM concept_group WHERE id=?", (group_id,))
+            if not cur.fetchone():
+                raise HTTPException(404, "Group not found")
+    finally:
+        conn.close()
+    return [
+        {
+            "id": r[0],
+            "concept_group_id": r[1],
+            "concept_group_uid": r[2],
+            "action": r[3],
+            "before": json.loads(r[4]) if r[4] else None,
+            "after": json.loads(r[5]) if r[5] else None,
+            "performed_at": r[6],
+        }
+        for r in rows
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -347,6 +651,7 @@ def add_concepts_to_group(group_id: int, payload: ConceptsAdd):
     from ..services.concepts import fetch_biomedical_concepts as _fetch_concepts
 
     lookup = {c["code"]: c["title"] for c in _fetch_concepts()}
+    before = _group_state(cur, uid)
     added = 0
     for code in payload.concept_codes:
         code = code.strip()
@@ -360,6 +665,7 @@ def add_concepts_to_group(group_id: int, payload: ConceptsAdd):
         )
         if cur.rowcount:
             added += 1
+    _audit_group_change(cur, "add_concepts", group_id, uid, before)
     conn.commit()
     conn.close()
     return {"added": added}
@@ -375,11 +681,13 @@ def remove_concept_from_group(group_id: int, concept_code: str):
     cur = conn.cursor()
     row = _fetch_group_row(cur, group_id, require_custom=True)
     uid = row[1]
+    before = _group_state(cur, uid)
     cur.execute(
         "DELETE FROM concept_group_concept "
         "WHERE concept_group_uid=? AND concept_code=?",
         (uid, concept_code),
     )
+    _audit_group_change(cur, "remove_concepts", group_id, uid, before)
     conn.commit()
     conn.close()
     return {"removed": True, "concept_code": concept_code}
@@ -405,6 +713,7 @@ def add_category_to_group(group_id: int, payload: CategoryAdd):
     )
 
     concepts = _fetch_by_cat(payload.category)
+    before = _group_state(cur, uid)
     added = 0
     for c in concepts:
         cur.execute(
@@ -414,6 +723,7 @@ def add_category_to_group(group_id: int, payload: CategoryAdd):
         )
         if cur.rowcount:
             added += 1
+    _audit_group_change(cur, "add_concepts", group_id, uid, before)
     conn.commit()
     conn.close()
     return {"added": added, "category": payload.category}
@@ -447,7 +757,7 @@ def assign_group_to_activity(soa_id: int, activity_id: int, group_id: int):
     row = _fetch_group_row(cur, group_id)
     group_uid = row[1]
 
-    added = _expand_group_to_activity(cur, soa_id, activity_id, activity_uid, group_uid)
+    added = _add_group_to_activity(cur, soa_id, activity_id, activity_uid, group_uid)
     conn.commit()
     conn.close()
     return {"assigned": True, "added": added, "group_uid": group_uid}
@@ -462,18 +772,22 @@ def unassign_group_from_activity(soa_id: int, activity_id: int, group_id: int):
     if not soa_exists(soa_id):
         raise HTTPException(404, "SOA not found")
     conn = _connect()
-    cur = conn.cursor()
-    row = _fetch_group_row(cur, group_id)
-    group_uid = row[1]
-    from ..services.concepts import _delete_activity_concepts
-
-    _delete_activity_concepts(
-        cur,
-        "activity_id=? AND soa_id=? AND concept_group_uid=?",
-        (activity_id, soa_id, group_uid),
-    )
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        row = _fetch_group_row(cur, group_id)
+        group_uid = row[1]
+        cur.execute(
+            "SELECT activity_uid FROM activity WHERE id=? AND soa_id=?",
+            (activity_id, soa_id),
+        )
+        act_row = cur.fetchone()
+        if not act_row:
+            raise HTTPException(404, "Activity not found")
+        # Same as the UI: the group's surrogates go too.
+        _remove_group_from_activity(cur, soa_id, activity_id, act_row[0], group_uid)
+        conn.commit()
+    finally:
+        conn.close()
     return {"unassigned": True, "group_uid": group_uid}
 
 
@@ -530,6 +844,9 @@ def ui_list_concept_groups(request: Request):
             }
             for r in cur.fetchall()
         ]
+        g["delete_warning"] = _delete_warning(
+            cur, g["name"], g["concept_group_uid"], len(g["surrogates"])
+        )
 
     # All surrogates (all SOAs) not yet assigned to any group, for add dropdown
     cur.execute(
@@ -594,6 +911,7 @@ def ui_create_concept_group(
         "(concept_group_uid, name, label, description) VALUES (?,?,?,?)",
         (uid, name, _nz(label), _nz(description)),
     )
+    new_group_id = cur.lastrowid
     # Copy concepts from an existing group if requested
     copy_id = int(copy_from_group_id) if copy_from_group_id.strip() else None
     if copy_id:
@@ -609,6 +927,7 @@ def ui_create_concept_group(
                 "FROM concept_group_concept WHERE concept_group_uid=?",
                 (uid, src_row[0]),
             )
+    _audit_group_change(cur, "create", new_group_id, uid, None)
     conn.commit()
     conn.close()
     return RedirectResponse("/ui/concept-groups", status_code=303)
@@ -626,10 +945,12 @@ def ui_update_concept_group(
     cur = conn.cursor()
     row = _fetch_group_row(cur, group_id, require_custom=True)
     new_name = name.strip() or row[2]
+    before = _group_state(cur, row[1])
     cur.execute(
         "UPDATE concept_group SET name=?, label=?, description=? WHERE id=?",
         (new_name, _nz(label), _nz(description), group_id),
     )
+    _audit_group_change(cur, "update", group_id, row[1], before)
     conn.commit()
     conn.close()
     return RedirectResponse("/ui/concept-groups", status_code=303)
@@ -638,11 +959,14 @@ def ui_update_concept_group(
 @ui_router.post("/ui/concept-groups/{group_id}/delete", response_class=HTMLResponse)
 def ui_delete_concept_group(request: Request, group_id: int):
     conn = _connect()
-    cur = conn.cursor()
-    row = _fetch_group_row(cur, group_id, require_custom=True)
-    _delete_group(cur, group_id, row[1])
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        row = _fetch_group_row(cur, group_id, require_custom=True)
+        _delete_group(cur, group_id, row[1])
+        conn.commit()
+    finally:
+        # Closing without a commit rolls the delete and its audit back.
+        conn.close()
     return RedirectResponse("/ui/concept-groups", status_code=303)
 
 
@@ -669,11 +993,13 @@ def ui_add_concept_to_group(
 
     lookup = {c["code"]: c["title"] for c in _fetch_concepts()}
     title = lookup.get(code, code)
+    before = _group_state(cur, uid)
     cur.execute(
         "INSERT OR IGNORE INTO concept_group_concept "
         "(concept_group_uid, concept_code, concept_title) VALUES (?,?,?)",
         (uid, code, title),
     )
+    _audit_group_change(cur, "add_concepts", group_id, uid, before)
     conn.commit()
     conn.close()
     return RedirectResponse("/ui/concept-groups", status_code=303)
@@ -691,11 +1017,13 @@ def ui_remove_concept_from_group(
     conn = _connect()
     cur = conn.cursor()
     uid = _fetch_custom_group_uid(cur, group_id)
+    before = _group_state(cur, uid)
     cur.execute(
         "DELETE FROM concept_group_concept "
         "WHERE concept_group_uid=? AND concept_code=?",
         (uid, concept_code.strip()),
     )
+    _audit_group_change(cur, "remove_concepts", group_id, uid, before)
     conn.commit()
     conn.close()
     return RedirectResponse("/ui/concept-groups", status_code=303)
@@ -718,12 +1046,14 @@ def ui_add_category_to_group(
     )
 
     concepts = _fetch_by_cat(category.strip())
+    before = _group_state(cur, uid)
     for c in concepts:
         cur.execute(
             "INSERT OR IGNORE INTO concept_group_concept "
             "(concept_group_uid, concept_code, concept_title) VALUES (?,?,?)",
             (uid, c["code"], c.get("title", c["code"])),
         )
+    _audit_group_change(cur, "add_concepts", group_id, uid, before)
     conn.commit()
     conn.close()
     return RedirectResponse("/ui/concept-groups", status_code=303)
@@ -743,15 +1073,62 @@ def ui_add_surrogate_to_group(
     surrogate_id: int = Form(...),
 ):
     conn = _connect()
-    cur = conn.cursor()
-    group_uid = _fetch_custom_group_uid(cur, group_id)
+    try:
+        cur = conn.cursor()
+        group_uid = _fetch_custom_group_uid(cur, group_id)
+        _set_surrogate_group(
+            cur, group_id, group_uid, surrogate_id, group_uid, "add_surrogate"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return RedirectResponse("/ui/concept-groups", status_code=303)
+
+
+def _set_surrogate_group(
+    cur,
+    group_id: int,
+    group_uid: str,
+    surrogate_id: int,
+    new_uid: Optional[str],
+    action: str,
+) -> None:
+    """Move a surrogate into (new_uid) or out of (None) group_uid,
+    and audit it in the group and in the surrogate's study.
+
+    Removing only applies to a surrogate in this group; a surrogate
+    that is not changes nothing.
+    """
+    cur.execute(
+        "SELECT soa_id, surrogate_uid, name, concept_group_uid"
+        " FROM biomedical_concept_surrogate WHERE id=?",
+        (surrogate_id,),
+    )
+    row = cur.fetchone()
+    if not row:
+        raise HTTPException(404, "Surrogate not found")
+    soa_id, surrogate_uid, surrogate_name, old_uid = row
+    if old_uid == new_uid or (new_uid is None and old_uid != group_uid):
+        return
+    before_group = _group_state(cur, group_uid)
     cur.execute(
         "UPDATE biomedical_concept_surrogate SET concept_group_uid=? WHERE id=?",
-        (group_uid, surrogate_id),
+        (new_uid, surrogate_id),
     )
-    conn.commit()
-    conn.close()
-    return RedirectResponse("/ui/concept-groups", status_code=303)
+    surrogate = {
+        "id": surrogate_id,
+        "surrogate_uid": surrogate_uid,
+        "name": surrogate_name,
+    }
+    _record_bc_surrogate_audit(
+        soa_id,
+        "update",
+        surrogate_id,
+        before={**surrogate, "concept_group_uid": old_uid},
+        after={**surrogate, "concept_group_uid": new_uid},
+        cur=cur,
+    )
+    _audit_group_change(cur, action, group_id, group_uid, before_group)
 
 
 @ui_router.post(
@@ -764,13 +1141,15 @@ def ui_remove_surrogate_from_group(
     surrogate_id: int = Form(...),
 ):
     conn = _connect()
-    cur = conn.cursor()
-    cur.execute(
-        "UPDATE biomedical_concept_surrogate SET concept_group_uid=NULL WHERE id=?",
-        (surrogate_id,),
-    )
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        group_uid = _fetch_custom_group_uid(cur, group_id)
+        _set_surrogate_group(
+            cur, group_id, group_uid, surrogate_id, None, "remove_surrogate"
+        )
+        conn.commit()
+    finally:
+        conn.close()
     return RedirectResponse("/ui/concept-groups", status_code=303)
 
 
@@ -819,7 +1198,7 @@ def ui_add_group_to_activity(
     )
     codes = [r[0] for r in cur.fetchall()]
 
-    _expand_group_to_activity(cur, soa_id, activity_id, activity_uid, concept_group_uid)
+    _add_group_to_activity(cur, soa_id, activity_id, activity_uid, concept_group_uid)
     conn.commit()
     conn.close()
 
@@ -867,17 +1246,8 @@ def ui_remove_group_from_activity(
         conn.close()
         raise HTTPException(404, "Activity not found")
     activity_uid = act_row[0]
-    from ..services.concepts import _delete_activity_concepts
-
-    _delete_activity_concepts(
-        cur,
-        "activity_id=? AND soa_id=? AND concept_group_uid=?",
-        (activity_id, soa_id, concept_group_uid),
-    )
-    cur.execute(
-        "DELETE FROM activity_surrogate "
-        "WHERE activity_uid=? AND soa_id=? AND concept_group_uid=?",
-        (activity_uid, soa_id, concept_group_uid),
+    _remove_group_from_activity(
+        cur, soa_id, activity_id, activity_uid, concept_group_uid
     )
     conn.commit()
     conn.close()

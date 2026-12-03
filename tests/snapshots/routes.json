@@ -48,6 +48,7 @@
  "GET /",
  "GET /cdash/terminology",
  "GET /concept-groups",
+ "GET /concept-groups/{group_id}/audit",
  "GET /concepts/status",
  "GET /ddf-ct/terminology",
  "GET /define-xml/terminology",
