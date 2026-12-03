@@ -511,3 +511,104 @@ def test_migration_is_idempotent():
         "after_json",
         "performed_at",
     }
+
+
+def _assign_dss(soa_id: int, activity_id: int, code: str = CODE) -> None:
+    _exec(
+        "INSERT INTO activity_concept_dss (soa_id, activity_id, concept_code,"
+        " dss_title, dss_href, dss_domain) VALUES (?,?,?,?,?,?)",
+        (soa_id, activity_id, code, f"DSS {code}", f"/dss/{code}", "LB"),
+    )
+
+
+def _assign_crf(soa_id: int, activity_id: int, code: str = CODE) -> None:
+    _exec(
+        "INSERT INTO activity_concept_crf (soa_id, activity_id, concept_code,"
+        " crf_title, crf_href) VALUES (?,?,?,?,?)",
+        (soa_id, activity_id, code, f"CRF {code}", f"/crf/{code}"),
+    )
+
+
+def _warning_page() -> str:
+    return html.unescape(client.get("/ui/concept-groups").text)
+
+
+def test_delete_warning_counts_dss_and_crf_assignments():
+    """The delete removes the activities' DSS and CRF assignments for
+    the group's concepts (#449), so the warning says how many (#457)."""
+    name = _unique("Assigned")
+    group_id, uid = _new_group(name)
+    study_name = _unique("Assigned study")
+    soa_id = _new_soa(study_name)
+    _new_surrogate(soa_id, uid)
+    one, _ = _new_activity(soa_id, "One")
+    two, _ = _new_activity(soa_id, "Two")
+    for activity_id in (one, two):
+        _assign(soa_id, activity_id, group_id)
+        _assign_dss(soa_id, activity_id)
+    _assign_crf(soa_id, one)
+
+    assert (
+        f"Delete group '{name}'? It is used by 2 activities in 1 study"
+        f" ({study_name}) and has 1 surrogate as a member. Deleting it"
+        " removes its concepts and surrogates from those activities, along"
+        " with 2 DSS assignments and 1 CRF assignment, and takes its"
+        " surrogates out of the group. This cannot be undone." in _warning_page()
+    )
+
+
+def test_delete_warning_counts_only_the_kind_present():
+    name = _unique("CRF only")
+    group_id, _ = _new_group(name)
+    study_name = _unique("CRF study")
+    soa_id = _new_soa(study_name)
+    activity_id, _ = _new_activity(soa_id, "Only")
+    _assign(soa_id, activity_id, group_id)
+    _assign_crf(soa_id, activity_id)
+
+    assert (
+        f"Delete group '{name}'? It is used by 1 activity in 1 study"
+        f" ({study_name}). Deleting it removes its concepts and surrogates"
+        " from that activity, along with 1 CRF assignment. This cannot be"
+        " undone." in _warning_page()
+    )
+
+
+def test_delete_warning_count_matches_what_delete_removes():
+    """The counts are the rows _delete_group takes: not assignments for
+    codes outside the group, and across every study."""
+    name = _unique("Matched")
+    group_id, uid = _new_group(name)
+    soa_a, soa_b = _new_soa(), _new_soa()
+    a1, _ = _new_activity(soa_a, "A1")
+    b1, _ = _new_activity(soa_b, "B1")
+    for soa_id, activity_id in ((soa_a, a1), (soa_b, b1)):
+        _assign(soa_id, activity_id, group_id)
+        _assign_dss(soa_id, activity_id)
+        _assign_crf(soa_id, activity_id)
+    _assign_dss(soa_a, a1, "C457")
+    _assign_crf(soa_a, a1, "C457")
+
+    assert (
+        f"Delete group '{name}'? It is used by 2 activities in 2 studies"
+        in _warning_page()
+    )
+    assert (
+        "removes its concepts and surrogates from those activities, along"
+        " with 2 DSS assignments and 2 CRF assignments. This cannot be"
+        " undone." in _warning_page()
+    )
+
+    _delete_ui(group_id)
+
+    removals = [
+        _activity_audit(soa_id, activity_id)[-1][1]
+        for soa_id, activity_id in ((soa_a, a1), (soa_b, b1))
+    ]
+    assert sum(len(r["dss"]) for r in removals) == 2
+    assert sum(len(r["crf"]) for r in removals) == 2
+    assert _query(
+        "SELECT concept_code FROM activity_concept_dss WHERE soa_id=?"
+        " AND activity_id=?",
+        (soa_a, a1),
+    ) == [("C457",)]

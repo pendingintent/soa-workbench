@@ -315,6 +315,29 @@ def _plural(count: int, singular: str, plural: str) -> str:
     return f"{count} {singular if count == 1 else plural}"
 
 
+def _assignment_counts(cur, uid: str) -> tuple:
+    """How many DSS and CRF assignments deleting the group removes.
+
+    These are the rows _delete_group takes through
+    remove_concept_assignments: an assignment on an activity for a
+    code the group put on that activity (#449). Counted, not deleted,
+    for the delete warning (#457).
+    """
+    counts = []
+    for table in ("activity_concept_dss", "activity_concept_crf"):
+        cur.execute(
+            f"SELECT COUNT(*) FROM {table} t WHERE EXISTS ("
+            "SELECT 1 FROM activity_concept ac"
+            " JOIN activity a ON a.id=ac.activity_id AND a.soa_id=ac.soa_id"
+            " WHERE ac.concept_group_uid=? AND ac.soa_id=t.soa_id"
+            " AND ac.activity_id=t.activity_id"
+            " AND ac.concept_code=t.concept_code)",
+            (uid,),
+        )
+        counts.append(cur.fetchone()[0])
+    return tuple(counts)
+
+
 def _delete_warning(cur, name: str, uid: str, surrogate_count: int) -> str:
     """The confirm text for deleting a group: which studies it changes."""
     usage = _activity_group_usage(cur, uid)
@@ -342,7 +365,18 @@ def _delete_warning(cur, name: str, uid: str, surrogate_count: int) -> str:
     effects = []
     if usage:
         target = "that activity" if len(usage) == 1 else "those activities"
-        effects.append(f"removes its concepts and surrogates from {target}")
+        removes = f"removes its concepts and surrogates from {target}"
+        dss_count, crf_count = _assignment_counts(cur, uid)
+        assignments = [
+            _plural(count, f"{kind} assignment", f"{kind} assignments")
+            for kind, count in (("DSS", dss_count), ("CRF", crf_count))
+            if count
+        ]
+        if assignments:
+            removes += f", along with {' and '.join(assignments)}"
+            if surrogate_count:
+                removes += ","
+        effects.append(removes)
     if surrogate_count:
         effects.append("takes its surrogates out of the group")
     return (
