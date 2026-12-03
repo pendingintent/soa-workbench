@@ -47,6 +47,10 @@ for row_id, code in rows:
             skipped += 1
             continue
         data = resp.json()
+        if not isinstance(data, dict):
+            print(f"  SKIP {code}: unexpected payload")
+            skipped += 1
+            continue
         label = data.get("shortName")
         description = data.get("definition")
         cur.execute(
@@ -55,7 +59,9 @@ for row_id, code in rows:
         )
         updated += 1
         print(f"  OK   {code}: {label}")
-    except Exception as exc:
+    except (requests.RequestException, ValueError, sqlite3.Error) as exc:
+        # Connection or timeout, a body that isn't JSON
+        # (requests.JSONDecodeError is a ValueError), or a failed UPDATE.
         print(f"  ERR  {code}: {exc}")
         errors += 1
     time.sleep(0.1)  # avoid hammering the API

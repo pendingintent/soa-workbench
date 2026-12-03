@@ -43,8 +43,8 @@ jobs:
 
       - name: Lint (ruff)
         run: |
-          # Lint package code and tests
-          ruff check src/ tests
+          # Lint package code, tests and scripts (as pre-commit does)
+          ruff check src/ tests scripts
 
 
       - name: Run tests (pytest + coverage)
