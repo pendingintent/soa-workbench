@@ -109,13 +109,23 @@ output/*.json
 SOA Workbench Wishlist.docx
 NCT01750580_limited.json
 edit-column-collapse.html
-.claude
+# Claude Code: share skills, agents, settings.json and agent memory;
+# keep personal and runtime state local
+.claude/settings.local.json
+.claude/worktrees/
+.claude/.cc-writes/
+.claude/agent-memory-local/
+# Personal agent memory (user-level agent / user profile)
+.claude/agent-memory/cdisc-concept-explorer/
+.claude/agent-memory/*/user_profile.md
+# Byte-identical copies of files/USDM-IG_v4.pdf and
+# files/USDM_API_v4.0.0.json
+.claude/skills/usdm-modeler/references/
 api_test.py
 .scripts
 files/pilot_LZZT_narrative_2026MAR10.json
 .help
 files/NCT01797120.pdf
-.mcp.json
 ./files/D1_Master\ Protocol\ 2022-501050-11\ redacted.pdf
 
 
