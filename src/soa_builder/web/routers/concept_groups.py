@@ -14,7 +14,9 @@ from pydantic import BaseModel
 
 from ..db import _connect
 from ..utils import (
+    get_next_concept_group_uid,
     get_next_concept_uid as _get_next_concept_uid,
+    reserve_concept_group_uid,
     soa_exists,
 )
 
@@ -35,19 +37,38 @@ def _nz(v: Optional[str]) -> Optional[str]:
 
 
 def _next_group_uid(cur) -> str:
-    """Generate next ConceptGroup_N UID (globally monotonic, never reuses)."""
-    prefix = "ConceptGroup_"
-    max_n = 0
-    cur.execute("SELECT concept_group_uid FROM concept_group")
-    for (uid,) in cur.fetchall():
-        if isinstance(uid, str) and uid.startswith(prefix):
-            try:
-                n = int(uid[len(prefix) :])
-                if n > max_n:
-                    max_n = n
-            except (ValueError, IndexError):
-                pass
-    return f"{prefix}{max_n + 1}"
+    """Next ConceptGroup_N from the workbench-wide counter.
+
+    Never reissues a number, even one a deleted group had or a study
+    row still uses (issue #437).
+    """
+    return get_next_concept_group_uid(cur)
+
+
+def _delete_group(cur, group_id: int, uid: str) -> None:
+    """Delete a custom group and every study reference to it.
+
+    The uid is reserved first, so it is never issued again. In every
+    study, the group's activity concepts and the surrogates it added
+    to activities are removed, its surrogates leave the group, and its
+    grouping extensions are dropped. Nothing is left pointing at the
+    uid.
+    """
+    from ..services.concepts import _delete_activity_concepts
+
+    reserve_concept_group_uid(cur, uid)
+    cur.execute("DELETE FROM concept_group_concept WHERE concept_group_uid=?", (uid,))
+    _delete_activity_concepts(cur, "concept_group_uid=?", (uid,))
+    cur.execute("DELETE FROM activity_surrogate WHERE concept_group_uid=?", (uid,))
+    cur.execute(
+        "UPDATE biomedical_concept_surrogate SET concept_group_uid=NULL"
+        " WHERE concept_group_uid=?",
+        (uid,),
+    )
+    cur.execute(
+        "DELETE FROM activity_grouping_extension WHERE concept_group_uid=?", (uid,)
+    )
+    cur.execute("DELETE FROM concept_group WHERE id=?", (group_id,))
 
 
 def _fetch_group_row(cur, group_id: int, require_custom: bool = False):
@@ -302,14 +323,7 @@ def delete_concept_group(group_id: int):
     conn = _connect()
     cur = conn.cursor()
     row = _fetch_group_row(cur, group_id, require_custom=True)
-    uid = row[1]
-    cur.execute("DELETE FROM concept_group_concept WHERE concept_group_uid=?", (uid,))
-    cur.execute("PRAGMA table_info(activity_concept)")
-    if "concept_group_uid" in {r[1] for r in cur.fetchall()}:
-        from ..services.concepts import _delete_activity_concepts
-
-        _delete_activity_concepts(cur, "concept_group_uid=?", (uid,))
-    cur.execute("DELETE FROM concept_group WHERE id=?", (group_id,))
+    _delete_group(cur, group_id, row[1])
     conn.commit()
     conn.close()
     return {"deleted": True, "id": group_id}
@@ -626,14 +640,7 @@ def ui_delete_concept_group(request: Request, group_id: int):
     conn = _connect()
     cur = conn.cursor()
     row = _fetch_group_row(cur, group_id, require_custom=True)
-    uid = row[1]
-    cur.execute("DELETE FROM concept_group_concept WHERE concept_group_uid=?", (uid,))
-    cur.execute("PRAGMA table_info(activity_concept)")
-    if "concept_group_uid" in {r[1] for r in cur.fetchall()}:
-        from ..services.concepts import _delete_activity_concepts
-
-        _delete_activity_concepts(cur, "concept_group_uid=?", (uid,))
-    cur.execute("DELETE FROM concept_group WHERE id=?", (group_id,))
+    _delete_group(cur, group_id, row[1])
     conn.commit()
     conn.close()
     return RedirectResponse("/ui/concept-groups", status_code=303)
