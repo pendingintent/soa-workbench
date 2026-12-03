@@ -29,6 +29,9 @@ from .m0121_sponsor_role_from_org_type import m0121_sponsor_role_from_org_type
 from .m0122_study_design_audit import m0122_study_design_audit
 from .m0123_global_uid_counter import m0123_global_uid_counter
 from .m0124_concept_group_audit import m0124_concept_group_audit
+from .m0125_remove_orphaned_activity_rows import (
+    m0125_remove_orphaned_activity_rows,
+)
 from .legacy_amendments import (
     _migrate_add_amendment_geographic_scope_audit_table,
     _migrate_add_amendment_geographic_scope_table,
@@ -395,6 +398,10 @@ MIGRATIONS = (
     ("m0122_study_design_audit", m0122_study_design_audit),
     ("m0123_global_uid_counter", m0123_global_uid_counter),
     ("m0124_concept_group_audit", m0124_concept_group_audit),
+    (
+        "m0125_remove_orphaned_activity_rows",
+        m0125_remove_orphaned_activity_rows,
+    ),
 )
 
 # name -> why it must keep running on every boot

@@ -14,7 +14,7 @@ from ..utils import soa_exists
 from fastapi import HTTPException
 from typing import Any
 from typing import List
-from ..audit import _record_activity_audit
+from ..services.activities import delete_activity_cascade
 from ..services.matrix import _fetch_matrix
 from ..services.matrix import _reindex
 from ..services.studies import DuplicateStudyIdError
@@ -283,7 +283,9 @@ def import_matrix(soa_id: int, payload: MatrixImport):
     if payload.reset:
         cur.execute("DELETE FROM matrix_cells WHERE soa_id=?", (soa_id,))
         cur.execute("DELETE FROM instances WHERE soa_id=?", (soa_id,))
-        cur.execute("DELETE FROM activity WHERE soa_id=?", (soa_id,))
+        cur.execute("SELECT id FROM activity WHERE soa_id=?", (soa_id,))
+        for (old_activity_id,) in cur.fetchall():
+            delete_activity_cascade(cur, soa_id, old_activity_id)
 
     # Insert instances
     cur.execute("PRAGMA table_info(instances)")
@@ -363,26 +365,13 @@ def delete_activity(soa_id: int, activity_id: int):
     if not soa_exists(soa_id):
         raise HTTPException(404, "SOA not found")
     conn = _connect()
-    cur = conn.cursor()
-    cur.execute("SELECT 1 FROM activity WHERE id=? AND soa_id=?", (activity_id, soa_id))
-    if not cur.fetchone():
+    try:
+        # Removes every row that refers to the activity and audits
+        # the delete, in one transaction (issue #444).
+        if delete_activity_cascade(conn.cursor(), soa_id, activity_id) is None:
+            raise HTTPException(404, "Activity not found")
+        conn.commit()
+    finally:
         conn.close()
-        raise HTTPException(404, "Activity not found")
-    cur.execute(
-        "SELECT id,name,order_index FROM activity WHERE id=?",
-        (activity_id,),
-    )
-    b = cur.fetchone()
-    before = None
-    if b:
-        before = {"id": b[0], "name": b[1], "order_index": b[2]}
-    cur.execute(
-        "DELETE FROM matrix_cells WHERE soa_id=? AND activity_id=?",
-        (soa_id, activity_id),
-    )
-    cur.execute("DELETE FROM activity WHERE id=?", (activity_id,))
-    conn.commit()
-    conn.close()
     _reindex("activity", soa_id)
-    _record_activity_audit(soa_id, "delete", activity_id, before=before, after=None)
     return {"deleted_activity_id": activity_id}
