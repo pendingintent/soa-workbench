@@ -35,6 +35,9 @@ from .m0125_remove_orphaned_activity_rows import (
 from .m0126_remove_orphaned_concept_assignments import (
     m0126_remove_orphaned_concept_assignments,
 )
+from .m0127_remove_orphaned_concept_assignments_again import (
+    m0127_remove_orphaned_concept_assignments_again,
+)
 from .legacy_amendments import (
     _migrate_add_amendment_geographic_scope_audit_table,
     _migrate_add_amendment_geographic_scope_table,
@@ -408,6 +411,10 @@ MIGRATIONS = (
     (
         "m0126_remove_orphaned_concept_assignments",
         m0126_remove_orphaned_concept_assignments,
+    ),
+    (
+        "m0127_remove_orphaned_concept_assignments_again",
+        m0127_remove_orphaned_concept_assignments_again,
     ),
 )
 

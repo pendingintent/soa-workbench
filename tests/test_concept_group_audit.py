@@ -210,6 +210,8 @@ def test_delete_is_audited_in_every_study_it_changes(delete):
         "concept_codes": [CODE],
         "surrogate_uids": [surrogate_uid],
         "reason": "concept group deleted",
+        "dss": [],
+        "crf": [],
     }
     assert _activity_audit(soa_a, a1)[-1] == ("remove_concept_group", removed, None)
     assert _activity_audit(soa_a, a2)[-1] == ("remove_concept_group", removed, None)
@@ -397,7 +399,7 @@ def test_assigning_and_removing_a_group_is_audited(assign, unassign):
     }
     assert _activity_audit(soa_id, activity_id) == [
         ("add_concept_group", None, change),
-        ("remove_concept_group", change, None),
+        ("remove_concept_group", {**change, "dss": [], "crf": []}, None),
     ]
     # Removing the group also removes the surrogates it added.
     assert (

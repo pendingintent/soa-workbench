@@ -1708,7 +1708,7 @@ def add_activity_concepts(
     return added
 
 
-def _concept_assignments(cur, table: str, columns, soa_id, activity_id, codes):
+def _take_rows(cur, table: str, columns, soa_id, activity_id, codes) -> list:
     placeholders = ",".join("?" for _ in codes)
     where = f" WHERE soa_id=? AND activity_id=? AND concept_code IN ({placeholders})"
     args = (soa_id, activity_id, *codes)
@@ -1719,6 +1719,26 @@ def _concept_assignments(cur, table: str, columns, soa_id, activity_id, codes):
     rows = [{"code": r[0], **dict(zip(columns, r[1:]))} for r in cur.fetchall()]
     cur.execute(f"DELETE FROM {table}{where}", args)
     return rows
+
+
+def remove_concept_assignments(cur, soa_id: int, activity_id: int, codes) -> dict:
+    """Delete the activity's DSS and CRF assignments for ``codes``.
+
+    Call when those codes come off the activity, in the same
+    transaction. Returns ``{"dss": [...], "crf": [...]}``, the rows
+    removed, for the audit entry. With no codes it does nothing.
+    """
+    codes = list(dict.fromkeys(codes))
+    if not codes:
+        return {"dss": [], "crf": []}
+    return {
+        "dss": _take_rows(
+            cur, "activity_concept_dss", _DSS_AUDIT_COLUMNS, soa_id, activity_id, codes
+        ),
+        "crf": _take_rows(
+            cur, "activity_concept_crf", _CRF_AUDIT_COLUMNS, soa_id, activity_id, codes
+        ),
+    }
 
 
 def remove_activity_concepts(
@@ -1765,12 +1785,7 @@ def remove_activity_concepts(
     # Every add path skips codes already on the activity, so a code
     # has one row there and its assignments go with it.
     codes = list(dict.fromkeys(c["code"] for c in concepts))
-    dss = _concept_assignments(
-        cur, "activity_concept_dss", _DSS_AUDIT_COLUMNS, soa_id, activity_id, codes
-    )
-    crf = _concept_assignments(
-        cur, "activity_concept_crf", _CRF_AUDIT_COLUMNS, soa_id, activity_id, codes
-    )
+    assignments = remove_concept_assignments(cur, soa_id, activity_id, codes)
     _delete_activity_concepts(cur, scope, args)
     _record_activity_audit(
         soa_id,
@@ -1780,8 +1795,7 @@ def remove_activity_concepts(
             "activity_uid": _activity_uid(cur, soa_id, activity_id),
             "source": source,
             "concepts": concepts,
-            "dss": dss,
-            "crf": crf,
+            **assignments,
         },
         after=None,
         cur=cur,
