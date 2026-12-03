@@ -255,3 +255,28 @@ def test_fresh_uid_for_an_imported_group_skips_referenced_uids():
     new_uid = _imported_group_uid(new_soa)
     assert new_uid != uid
     assert _concepts(new_uid) == ["C51948"]
+
+
+def test_withdrawn_cdisc_group_stays_withdrawn_on_another_workbench():
+    """A CDISC group withdrawn upstream (#455) is still withdrawn when
+    its study is imported where the group doesn't exist."""
+    uid = f"cdisc:S{uuid.uuid4().hex[:6]}:V1"
+    _group(uid, "Withdrawn group", ["C25298"], source="cdisc")
+    _exec(
+        "UPDATE concept_group SET withdrawn_at='2026-12-01T00:00:00+00:00'"
+        " WHERE concept_group_uid=?",
+        (uid,),
+    )
+    bundle = soa_bundle._export_soa_bundle(_study_using(uid))
+    (exported,) = [g for g in bundle["concept_groups"] if g["concept_group_uid"] == uid]
+    assert exported["withdrawn_at"] == "2026-12-01T00:00:00+00:00"
+    _exec("DELETE FROM concept_group_concept WHERE concept_group_uid=?", (uid,))
+    _exec("DELETE FROM concept_group WHERE concept_group_uid=?", (uid,))
+    _exec("DELETE FROM biomedical_concept_surrogate WHERE concept_group_uid=?", (uid,))
+
+    new_soa = soa_bundle._import_soa_bundle(bundle)["soa_id"]
+
+    assert _imported_group_uid(new_soa) == uid
+    assert _query(
+        "SELECT withdrawn_at FROM concept_group WHERE concept_group_uid=?", (uid,)
+    ) == [("2026-12-01T00:00:00+00:00",)]

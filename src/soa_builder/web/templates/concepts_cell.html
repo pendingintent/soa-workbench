@@ -94,7 +94,7 @@
             {% if ac.concept_group_uid not in _seen_group_uids %}
               {% set _ = _seen_group_uids.append(ac.concept_group_uid) %}
               <div class="am-concept-group-header">
-                [G] {% if ac.cdisc_scheme_name %}{{ ac.cdisc_scheme_name }}: {% endif %}{{ ac.group_name or ac.concept_group_uid }}
+                [G] {% if ac.cdisc_scheme_name %}{{ ac.cdisc_scheme_name }}: {% endif %}{{ ac.group_name or ac.concept_group_uid }}{% if ac.group_withdrawn %} <span class="am-text-muted" title="Removed from the CDISC classification data. It stays on this activity until removed, and can't be added again.">(withdrawn upstream)</span>{% endif %}
                 {% if not readonly %}
                 <form hx-post="/ui/soa/{{ soa_id }}/activity/{{ activity_id }}/concept-groups/remove"
                       hx-target="#concepts-cell-{{ cell_id_suffix }}"
@@ -142,7 +142,7 @@
           {% if s.concept_group_uid not in _seen_group_uids %}
             {% set _ = _seen_group_uids.append(s.concept_group_uid) %}
             <div class="am-concept-group-header">
-              [G] {% if s.cdisc_scheme_name %}{{ s.cdisc_scheme_name }}: {% endif %}{{ s.group_name or s.concept_group_uid }}
+              [G] {% if s.cdisc_scheme_name %}{{ s.cdisc_scheme_name }}: {% endif %}{{ s.group_name or s.concept_group_uid }}{% if s.group_withdrawn %} <span class="am-text-muted" title="Removed from the CDISC classification data. It stays on this activity until removed, and can't be added again.">(withdrawn upstream)</span>{% endif %}
               {% if not readonly %}
               <form hx-post="/ui/soa/{{ soa_id }}/activity/{{ activity_id }}/concept-groups/remove"
                     hx-target="#concepts-cell-{{ cell_id_suffix }}"

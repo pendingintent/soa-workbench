@@ -38,6 +38,7 @@ from .m0126_remove_orphaned_concept_assignments import (
 from .m0127_remove_orphaned_concept_assignments_again import (
     m0127_remove_orphaned_concept_assignments_again,
 )
+from .m0128_concept_group_withdrawn import m0128_concept_group_withdrawn
 from .legacy_amendments import (
     _migrate_add_amendment_geographic_scope_audit_table,
     _migrate_add_amendment_geographic_scope_table,
@@ -416,6 +417,7 @@ MIGRATIONS = (
         "m0127_remove_orphaned_concept_assignments_again",
         m0127_remove_orphaned_concept_assignments_again,
     ),
+    ("m0128_concept_group_withdrawn", m0128_concept_group_withdrawn),
 )
 
 # name -> why it must keep running on every boot

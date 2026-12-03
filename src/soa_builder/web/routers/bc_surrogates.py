@@ -604,7 +604,8 @@ def _render_concepts_cell(request: Request, soa_id: int, activity_id: int):
     if has_group_uid and has_category:
         cur.execute(
             "SELECT ac.concept_code, ac.concept_title, ac.concept_group_uid, "
-            "cg.name AS group_name, cg.cdisc_scheme_name, ac.bc_category_name "
+            "cg.name AS group_name, cg.cdisc_scheme_name, ac.bc_category_name, "
+            "cg.withdrawn_at "
             "FROM activity_concept ac "
             "LEFT JOIN concept_group cg ON cg.concept_group_uid=ac.concept_group_uid "
             "WHERE ac.activity_id=? AND ac.soa_id=? "
@@ -622,13 +623,14 @@ def _render_concepts_cell(request: Request, soa_id: int, activity_id: int):
                 "group_name": r[3],
                 "cdisc_scheme_name": r[4],
                 "bc_category_name": r[5],
+                "group_withdrawn": bool(r[6]),
             }
             for r in cur.fetchall()
         ]
     elif has_group_uid:
         cur.execute(
             "SELECT ac.concept_code, ac.concept_title, ac.concept_group_uid, "
-            "cg.name AS group_name, cg.cdisc_scheme_name "
+            "cg.name AS group_name, cg.cdisc_scheme_name, cg.withdrawn_at "
             "FROM activity_concept ac "
             "LEFT JOIN concept_group cg ON cg.concept_group_uid=ac.concept_group_uid "
             "WHERE ac.activity_id=? AND ac.soa_id=? "
@@ -645,6 +647,7 @@ def _render_concepts_cell(request: Request, soa_id: int, activity_id: int):
                 "group_name": r[3],
                 "cdisc_scheme_name": r[4],
                 "bc_category_name": None,
+                "group_withdrawn": bool(r[5]),
             }
             for r in cur.fetchall()
         ]
@@ -672,7 +675,8 @@ def _render_concepts_cell(request: Request, soa_id: int, activity_id: int):
     # Fetch linked surrogates (include concept_group_uid and group name)
     cur.execute(
         "SELECT bcs.id, bcs.surrogate_uid, bcs.name, bcs.label,"
-        " asr.concept_group_uid, cg.name AS group_name, cg.cdisc_scheme_name "
+        " asr.concept_group_uid, cg.name AS group_name, cg.cdisc_scheme_name,"
+        " cg.withdrawn_at "
         "FROM activity_surrogate asr "
         "JOIN biomedical_concept_surrogate bcs "
         "ON bcs.surrogate_uid=asr.surrogate_uid AND bcs.soa_id=asr.soa_id "
@@ -691,6 +695,7 @@ def _render_concepts_cell(request: Request, soa_id: int, activity_id: int):
             "concept_group_uid": r[4],
             "group_name": r[5],
             "cdisc_scheme_name": r[6],
+            "group_withdrawn": bool(r[7]),
         }
         for r in cur.fetchall()
     ]

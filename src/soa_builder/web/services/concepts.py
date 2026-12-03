@@ -957,7 +957,7 @@ def _get_activity_concepts(activity_id: int):
     if has_soa and has_group:
         cur.execute(
             "SELECT ac.concept_code, ac.concept_title, "
-            "ac.concept_group_uid, cg.name AS group_name "
+            "ac.concept_group_uid, cg.name AS group_name, cg.withdrawn_at "
             "FROM activity_concept ac "
             "LEFT JOIN concept_group cg "
             "ON cg.concept_group_uid=ac.concept_group_uid "
@@ -972,6 +972,7 @@ def _get_activity_concepts(activity_id: int):
                 "title": r[1],
                 "concept_group_uid": r[2],
                 "group_name": r[3],
+                "group_withdrawn": bool(r[4]),
             }
             for r in cur.fetchall()
         ]
@@ -1023,7 +1024,8 @@ _CDISC_SCHEME_HEADING_ORDER = [
 def _get_concept_group_sections():
     """Return concept_group rows organized into "Add group" dropdown
     sections: one per CDISC classification scheme (in a fixed display
-    order), then "Custom Concept Groups" last. Only non-empty sections
+    order), then "Custom Concept Groups" last. CDISC groups withdrawn
+    upstream are left out: they can't be assigned (#455). Only non-empty sections
     are included. Each group dict has {id, concept_group_uid, name,
     label} — unchanged shape from before CDISC groups existed.
     """
@@ -1031,7 +1033,7 @@ def _get_concept_group_sections():
     cur = conn.cursor()
     cur.execute(
         "SELECT id, concept_group_uid, name, label, source, cdisc_scheme_name "
-        "FROM concept_group ORDER BY id"
+        "FROM concept_group WHERE withdrawn_at IS NULL ORDER BY id"
     )
     rows = cur.fetchall()
     conn.close()
