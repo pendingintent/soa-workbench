@@ -1731,6 +1731,13 @@
     "notnull": 0,
     "pk": 0,
     "type": "TEXT"
+   },
+   {
+    "default": null,
+    "name": "withdrawn_at",
+    "notnull": 0,
+    "pk": 0,
+    "type": "TEXT"
    }
   ],
   "indexes": {

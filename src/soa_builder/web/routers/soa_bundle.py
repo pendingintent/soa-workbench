@@ -199,6 +199,9 @@ _CONCEPT_GROUP_COLUMNS = (
     "cdisc_scheme_id",
     "cdisc_scheme_name",
     "cdisc_value_id",
+    # A CDISC group withdrawn upstream (#455). Older bundles have no
+    # such key and import as not withdrawn; the next sync corrects it.
+    "withdrawn_at",
 )
 
 

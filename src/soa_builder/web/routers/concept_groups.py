@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import time
+from datetime import datetime, timezone
 from typing import List, Optional
 
 import requests
@@ -20,6 +21,7 @@ from ..audit import (
 )
 from ..db import _connect
 from ..utils import (
+    CONCEPT_GROUP_UID_TABLES,
     get_next_concept_group_uid,
     get_next_concept_uid as _get_next_concept_uid,
     reserve_concept_group_uid,
@@ -55,7 +57,8 @@ def _group_state(cur, uid: str) -> Optional[dict]:
     """The group's fields, concept codes and member surrogates, for
     the audit trail. None when no group has this uid."""
     cur.execute(
-        "SELECT name, label, description FROM concept_group WHERE concept_group_uid=?",
+        "SELECT name, label, description, source, withdrawn_at FROM concept_group"
+        " WHERE concept_group_uid=?",
         (uid,),
     )
     row = cur.fetchone()
@@ -78,6 +81,8 @@ def _group_state(cur, uid: str) -> Optional[dict]:
         "name": row[0],
         "label": row[1],
         "description": row[2],
+        "source": row[3] or "custom",
+        "withdrawn_at": row[4],
         "concepts": concepts,
         "surrogates": surrogates,
     }
@@ -96,6 +101,37 @@ def _group_name(cur, uid: str) -> Optional[str]:
     cur.execute("SELECT name FROM concept_group WHERE concept_group_uid=?", (uid,))
     row = cur.fetchone()
     return row[0] if row else None
+
+
+def _group_id(cur, uid: str) -> Optional[int]:
+    cur.execute("SELECT id FROM concept_group WHERE concept_group_uid=?", (uid,))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def _group_is_used(cur, uid: str) -> bool:
+    """True when a study row still refers to the group's uid."""
+    for table in CONCEPT_GROUP_UID_TABLES:
+        if table == "concept_group":
+            continue
+        cur.execute(f"SELECT 1 FROM {table} WHERE concept_group_uid=? LIMIT 1", (uid,))
+        if cur.fetchone():
+            return True
+    return False
+
+
+def _reject_withdrawn(cur, uid: str) -> None:
+    """400 for a CDISC group withdrawn upstream: it stays on the
+    activities that have it, but can't be assigned again (#455)."""
+    cur.execute(
+        "SELECT withdrawn_at FROM concept_group WHERE concept_group_uid=?", (uid,)
+    )
+    row = cur.fetchone()
+    if row and row[0]:
+        raise HTTPException(
+            400,
+            "This CDISC group was withdrawn upstream and can no longer be assigned.",
+        )
 
 
 def _activity_group_usage(
@@ -778,12 +814,16 @@ def assign_group_to_activity(soa_id: int, activity_id: int, group_id: int):
         raise HTTPException(404, "Activity not found")
     activity_uid = act_row[0]
 
-    row = _fetch_group_row(cur, group_id)
-    group_uid = row[1]
-
-    added = _add_group_to_activity(cur, soa_id, activity_id, activity_uid, group_uid)
-    conn.commit()
-    conn.close()
+    try:
+        row = _fetch_group_row(cur, group_id)
+        group_uid = row[1]
+        _reject_withdrawn(cur, group_uid)
+        added = _add_group_to_activity(
+            cur, soa_id, activity_id, activity_uid, group_uid
+        )
+        conn.commit()
+    finally:
+        conn.close()
     return {"assigned": True, "added": added, "group_uid": group_uid}
 
 
@@ -1214,6 +1254,11 @@ def ui_add_group_to_activity(
     if not cur.fetchone():
         conn.close()
         raise HTTPException(404, "Group not found")
+    try:
+        _reject_withdrawn(cur, concept_group_uid)
+    except HTTPException:
+        conn.close()
+        raise
 
     # Fetch group concepts before expanding (for background enrichment)
     cur.execute(
@@ -1406,6 +1451,7 @@ def sync_cdisc_concept_groups(force: bool = False) -> dict:
         current_uids = set()
         groups_synced = 0
         members_synced = 0
+        removed = withdrawn = restored = 0
 
         for value in data["values"]:
             scheme = schemes_by_id.get(value["scheme_id"])
@@ -1413,6 +1459,21 @@ def sync_cdisc_concept_groups(force: bool = False) -> dict:
                 continue
             uid = f"cdisc:{value['scheme_id']}:{value['value_id']}"
             current_uids.add(uid)
+            # Each change is audited in concept_group_audit (#455): a
+            # new group as one create entry, an existing one step by
+            # step. _audit_group_change writes nothing when a step
+            # changed nothing.
+            before = _group_state(cur, uid)
+            group_id = _group_id(cur, uid)
+            if before and before["withdrawn_at"]:
+                cur.execute(
+                    "UPDATE concept_group SET withdrawn_at=NULL"
+                    " WHERE concept_group_uid=?",
+                    (uid,),
+                )
+                _audit_group_change(cur, "restore", group_id, uid, before)
+                restored += 1
+            step = _group_state(cur, uid)
             cur.execute(
                 """INSERT INTO concept_group
                     (concept_group_uid, name, label, description, source,
@@ -1436,6 +1497,9 @@ def sync_cdisc_concept_groups(force: bool = False) -> dict:
                 ),
             )
             groups_synced += 1
+            if before:
+                _audit_group_change(cur, "update", group_id, uid, step)
+                step = _group_state(cur, uid)
 
             desired_codes = set()
             for a in assignments_by_value.get(value["value_id"], []):
@@ -1454,6 +1518,9 @@ def sync_cdisc_concept_groups(force: bool = False) -> dict:
                     (uid, code, bc["short_name"]),
                 )
                 members_synced += 1
+            if before:
+                _audit_group_change(cur, "add_concepts", group_id, uid, step)
+                step = _group_state(cur, uid)
 
             # Remove members no longer assigned to this value.
             if desired_codes:
@@ -1468,12 +1535,47 @@ def sync_cdisc_concept_groups(force: bool = False) -> dict:
                     "DELETE FROM concept_group_concept WHERE concept_group_uid=?",
                     (uid,),
                 )
+            if before:
+                _audit_group_change(cur, "remove_concepts", group_id, uid, step)
+            else:
+                _record_concept_group_audit(
+                    "create",
+                    _group_id(cur, uid),
+                    uid,
+                    None,
+                    _group_state(cur, uid),
+                    cur=cur,
+                )
 
-        # Remove CDISC-sourced groups no longer present upstream.
+        # CDISC-sourced groups no longer present upstream: deleted when
+        # no study uses them, otherwise kept and marked withdrawn, so
+        # study data never changes without someone acting (#455).
         cur.execute("SELECT concept_group_uid FROM concept_group WHERE source='cdisc'")
         existing_cdisc_uids = {r[0] for r in cur.fetchall()}
         stale_uids = existing_cdisc_uids - current_uids
-        for uid in stale_uids:
+        if not current_uids and stale_uids:
+            # An empty upstream is far likelier a broken service than
+            # every classification value retired at once.
+            logger.warning(
+                "sync_cdisc_concept_groups: upstream returned no groups;"
+                " keeping %d existing CDISC groups",
+                len(stale_uids),
+            )
+            stale_uids = set()
+        now = datetime.now(timezone.utc).isoformat()
+        for uid in sorted(stale_uids):
+            state = _group_state(cur, uid)
+            group_id = _group_id(cur, uid)
+            if _group_is_used(cur, uid):
+                if not state["withdrawn_at"]:
+                    cur.execute(
+                        "UPDATE concept_group SET withdrawn_at=?"
+                        " WHERE concept_group_uid=?",
+                        (now, uid),
+                    )
+                    _audit_group_change(cur, "withdraw", group_id, uid, state)
+                    withdrawn += 1
+                continue
             cur.execute(
                 "DELETE FROM concept_group_concept WHERE concept_group_uid=?", (uid,)
             )
@@ -1481,13 +1583,24 @@ def sync_cdisc_concept_groups(force: bool = False) -> dict:
                 "DELETE FROM concept_group WHERE concept_group_uid=? AND source='cdisc'",
                 (uid,),
             )
+            _record_concept_group_audit(
+                "delete",
+                group_id,
+                uid,
+                before={**state, "reason": "removed upstream"},
+                after=None,
+                cur=cur,
+            )
+            removed += 1
 
         conn.commit()
         summary = {
             "synced": True,
             "groups": groups_synced,
             "members": members_synced,
-            "removed": len(stale_uids),
+            "removed": removed,
+            "withdrawn": withdrawn,
+            "restored": restored,
         }
         logger.info("sync_cdisc_concept_groups: %s", summary)
         return summary
