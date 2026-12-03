@@ -174,10 +174,18 @@ def _remove_group_from_activity(
 ) -> None:
     """Remove the group's concepts and surrogates from the activity,
     and audit what was removed."""
-    from ..services.concepts import _delete_activity_concepts
+    from ..services.concepts import (
+        _delete_activity_concepts,
+        remove_concept_assignments,
+    )
 
     usage = _activity_group_usage(cur, uid, soa_id, activity_id).get(
         (soa_id, activity_id)
+    )
+    # The group's codes come off the activity, so their DSS and CRF
+    # assignments go too (#449).
+    assignments = remove_concept_assignments(
+        cur, soa_id, activity_id, usage["concept_codes"] if usage else ()
     )
     _delete_activity_concepts(
         cur,
@@ -199,22 +207,27 @@ def _remove_group_from_activity(
                 _group_name(cur, uid),
                 usage["concept_codes"],
                 usage["surrogate_uids"],
+                **assignments,
             ),
             after=None,
             cur=cur,
         )
 
 
-def _audit_group_delete(cur, group_id: int, uid: str) -> None:
-    """Audit, in every study, what deleting the group will change.
+def _audit_group_delete(
+    cur, group_id: int, uid: str, usage: dict, assignments: dict
+) -> None:
+    """Audit, in every study, what deleting the group changes.
 
-    Call before anything is deleted. One remove_concept_group entry
-    per affected activity, one surrogate update per member surrogate,
-    and the group's own delete entry naming the studies it changed.
+    Call before the group's concepts, surrogates and row are deleted.
+    ``usage`` is _activity_group_usage(cur, uid) taken first, and
+    ``assignments`` the DSS and CRF assignments removed from each of
+    those activities. One remove_concept_group entry per affected
+    activity, one surrogate update per member surrogate, and the
+    group's own delete entry naming the studies it changed.
     """
     state = _group_state(cur, uid)
     name = state["name"] if state else None
-    usage = _activity_group_usage(cur, uid)
     for (soa_id, activity_id), entry in sorted(usage.items()):
         _record_activity_audit(
             soa_id,
@@ -226,6 +239,7 @@ def _audit_group_delete(cur, group_id: int, uid: str) -> None:
                 entry["concept_codes"],
                 entry["surrogate_uids"],
                 reason="concept group deleted",
+                **assignments[(soa_id, activity_id)],
             ),
             after=None,
             cur=cur,
@@ -305,16 +319,26 @@ def _delete_group(cur, group_id: int, uid: str) -> None:
     """Delete a custom group and every study reference to it.
 
     The uid is reserved first, so it is never issued again, and every
-    change is audited before it is made (issue #441). In every study,
-    the group's activity concepts and the surrogates it added to
-    activities are removed, its surrogates leave the group, and its
-    grouping extensions are dropped. Nothing is left pointing at the
-    uid.
+    change is audited in the same transaction (issue #441). In every study,
+    the group's activity concepts, their DSS and CRF assignments and
+    the surrogates it added to activities are removed, its surrogates
+    leave the group, and its grouping extensions are dropped. Nothing
+    is left pointing at the uid.
     """
-    from ..services.concepts import _delete_activity_concepts
+    from ..services.concepts import (
+        _delete_activity_concepts,
+        remove_concept_assignments,
+    )
 
     reserve_concept_group_uid(cur, uid)
-    _audit_group_delete(cur, group_id, uid)
+    usage = _activity_group_usage(cur, uid)
+    # The group's codes come off each activity, so their DSS and CRF
+    # assignments go too (#449).
+    assignments = {
+        key: remove_concept_assignments(cur, *key, entry["concept_codes"])
+        for key, entry in usage.items()
+    }
+    _audit_group_delete(cur, group_id, uid, usage, assignments)
     cur.execute("DELETE FROM concept_group_concept WHERE concept_group_uid=?", (uid,))
     _delete_activity_concepts(cur, "concept_group_uid=?", (uid,))
     cur.execute("DELETE FROM activity_surrogate WHERE concept_group_uid=?", (uid,))
