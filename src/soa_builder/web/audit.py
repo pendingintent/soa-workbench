@@ -154,6 +154,7 @@ def _record_activity_audit(
     activity_id: Optional[int],
     before: Optional[Dict[str, Any]] = None,
     after: Optional[Dict[str, Any]] = None,
+    cur=None,
 ):
     _record_audit(
         "activity_audit",
@@ -164,6 +165,7 @@ def _record_activity_audit(
         activity_id,
         before,
         after,
+        cur=cur,
     )
 
 
@@ -363,6 +365,7 @@ def _record_bc_surrogate_audit(
     surrogate_id: Optional[int],
     before: Optional[Dict[str, Any]] = None,
     after: Optional[Dict[str, Any]] = None,
+    cur=None,
 ):
     _record_audit(
         "biomedical_concept_surrogate_audit",
@@ -373,7 +376,49 @@ def _record_bc_surrogate_audit(
         surrogate_id,
         before,
         after,
+        cur=cur,
     )
+
+
+def _record_concept_group_audit(
+    action: str,
+    concept_group_id: Optional[int],
+    concept_group_uid: str,
+    before: Optional[Dict[str, Any]] = None,
+    after: Optional[Dict[str, Any]] = None,
+    cur=None,
+) -> None:
+    """Record a change to a concept group (issue #441).
+
+    Groups are shared across the workbench, so concept_group_audit has
+    no soa_id. What the change did to each study is recorded in that
+    study's own audit tables. With ``cur`` the row joins the caller's
+    transaction.
+    """
+    sql = (
+        "INSERT INTO concept_group_audit (concept_group_id, concept_group_uid,"
+        " action, before_json, after_json, performed_at) VALUES (?,?,?,?,?,?)"
+    )
+    values = (
+        concept_group_id,
+        concept_group_uid,
+        action,
+        _dump(before),
+        _dump(after),
+        _now(),
+    )
+    try:
+        if cur is not None:
+            cur.execute(sql, values)
+            return
+        conn = _connect()
+        try:
+            conn.execute(sql, values)
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:  # audit must never break the request
+        _note_failure("concept_group", exc)
 
 
 def _record_footnote_audit(
