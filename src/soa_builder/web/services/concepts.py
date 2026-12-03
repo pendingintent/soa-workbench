@@ -1627,3 +1627,184 @@ def _cleanup_orphaned_concept_rows(cur, soa_id: int, removed_pairs) -> None:
             "DELETE FROM code WHERE code_uid=? AND soa_id=?",
             (code_uid_val, soa_id),
         )
+
+
+_DSS_AUDIT_COLUMNS = ("dss_title", "dss_href", "dss_domain", "extension_attribute_uid")
+_CRF_AUDIT_COLUMNS = ("crf_title", "crf_href", "extension_attribute_uid")
+
+
+def _activity_uid(cur, soa_id: int, activity_id: int):
+    cur.execute(
+        "SELECT activity_uid FROM activity WHERE id=? AND soa_id=?",
+        (activity_id, soa_id),
+    )
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def add_activity_concepts(
+    cur,
+    soa_id: int,
+    activity_id: int,
+    codes,
+    source: str,
+    titles: Optional[dict] = None,
+    category_name: Optional[str] = None,
+) -> list:
+    """Add concept codes to an activity and audit the change.
+
+    Codes already on the activity are skipped. Each added code gets a
+    new concept uid and its biomedical concept. Writes one
+    ``add_concepts`` activity_audit entry in the caller's transaction,
+    or none when nothing was added. ``source`` is ``"manual"`` or
+    ``"category: <name>"``. Returns the added ``(code, concept_uid)``
+    pairs, for the caller to queue enrichment after it commits.
+    """
+    from ..audit import _record_activity_audit
+    from ..utils import get_next_concept_uid
+
+    titles = titles or {}
+    cur.execute(
+        "SELECT concept_code FROM activity_concept WHERE soa_id=? AND activity_id=?",
+        (soa_id, activity_id),
+    )
+    present = {r[0] for r in cur.fetchall()}
+    activity_uid = _activity_uid(cur, soa_id, activity_id)
+    added = []
+    for code in dict.fromkeys(c.strip() for c in codes if c and c.strip()):
+        if code in present:
+            continue
+        title = titles.get(code) or code
+        concept_uid = get_next_concept_uid(cur, soa_id)
+        cur.execute(
+            "INSERT INTO activity_concept (soa_id, activity_id, activity_uid,"
+            " concept_uid, concept_code, concept_title, bc_category_name)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (
+                soa_id,
+                activity_id,
+                activity_uid,
+                concept_uid,
+                code,
+                title,
+                category_name,
+            ),
+        )
+        _upsert_biomedical_concept(cur, soa_id, concept_uid, title, code)
+        added.append((code, concept_uid))
+    if added:
+        _record_activity_audit(
+            soa_id,
+            "add_concepts",
+            activity_id,
+            before=None,
+            after={
+                "activity_uid": activity_uid,
+                "source": source,
+                "concepts": [{"code": code, "concept_uid": uid} for code, uid in added],
+            },
+            cur=cur,
+        )
+    return added
+
+
+def _concept_assignments(cur, table: str, columns, soa_id, activity_id, codes):
+    placeholders = ",".join("?" for _ in codes)
+    where = f" WHERE soa_id=? AND activity_id=? AND concept_code IN ({placeholders})"
+    args = (soa_id, activity_id, *codes)
+    cur.execute(
+        f"SELECT concept_code, {', '.join(columns)} FROM {table}{where} ORDER BY id",
+        args,
+    )
+    rows = [{"code": r[0], **dict(zip(columns, r[1:]))} for r in cur.fetchall()]
+    cur.execute(f"DELETE FROM {table}{where}", args)
+    return rows
+
+
+def remove_activity_concepts(
+    cur,
+    soa_id: int,
+    activity_id: int,
+    source: str,
+    where_sql: str = "",
+    params=(),
+) -> list:
+    """Remove concepts from an activity and audit the change.
+
+    Removes the activity's concepts matching ``where_sql`` (a constant
+    SQL fragment with ``?`` placeholders for ``params``, ANDed with the
+    activity; empty for all), their DSS and CRF assignments, and the
+    biomedical concepts this leaves unused. Writes one
+    ``remove_concepts`` activity_audit entry in the caller's
+    transaction, listing each concept's group and category and the
+    assignments removed, or none when nothing matched. Returns the
+    removed codes.
+    """
+    from ..audit import _record_activity_audit
+
+    scope = "soa_id=? AND activity_id=?"
+    if where_sql:
+        scope += f" AND ({where_sql})"
+    args = (soa_id, activity_id, *params)
+    cur.execute(
+        "SELECT concept_code, concept_uid, concept_group_uid, bc_category_name"
+        f" FROM activity_concept WHERE {scope} ORDER BY id",
+        args,
+    )
+    concepts = [
+        {
+            "code": code,
+            "concept_uid": uid,
+            "concept_group_uid": group_uid,
+            "bc_category_name": category,
+        }
+        for code, uid, group_uid, category in cur.fetchall()
+    ]
+    if not concepts:
+        return []
+    # Every add path skips codes already on the activity, so a code
+    # has one row there and its assignments go with it.
+    codes = list(dict.fromkeys(c["code"] for c in concepts))
+    dss = _concept_assignments(
+        cur, "activity_concept_dss", _DSS_AUDIT_COLUMNS, soa_id, activity_id, codes
+    )
+    crf = _concept_assignments(
+        cur, "activity_concept_crf", _CRF_AUDIT_COLUMNS, soa_id, activity_id, codes
+    )
+    _delete_activity_concepts(cur, scope, args)
+    _record_activity_audit(
+        soa_id,
+        "remove_concepts",
+        activity_id,
+        before={
+            "activity_uid": _activity_uid(cur, soa_id, activity_id),
+            "source": source,
+            "concepts": concepts,
+            "dss": dss,
+            "crf": crf,
+        },
+        after=None,
+        cur=cur,
+    )
+    return codes
+
+
+def queue_concept_enrichment(
+    background_tasks, soa_id: int, added, populate_properties: bool = True
+) -> None:
+    """Queue the background enrichment for concepts just added.
+
+    Call after the commit. ``added`` is what add_activity_concepts
+    returned. The tasks are looked up here at call time, so tests can
+    patch them on this module.
+    """
+    for code, concept_uid in added:
+        background_tasks.add_task(_enrich_biomedical_concept_bg, code, soa_id)
+        background_tasks.add_task(_enrich_code_bg, code, soa_id)
+        if populate_properties:
+            background_tasks.add_task(
+                _populate_biomedical_concept_properties_bg,
+                code,
+                concept_uid,
+                soa_id,
+            )
