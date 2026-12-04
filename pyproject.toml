@@ -14,6 +14,10 @@ dependencies = [
   "pandas>=2.0.0",
   "click>=8.1.0",
   "fastapi>=0.110.0",
+  # fastapi 0.165 depends on opentelemetry-api; 1.46.0 changed
+  # get_logger() and fastapi's telemetry raises TypeError on every
+  # request. Drop this pin once a fastapi release supports 1.46.
+  "opentelemetry-api<1.46",
   "uvicorn>=0.23.0",
   "openpyxl>=3.1.0",
   "reportlab>=4.0.0",
