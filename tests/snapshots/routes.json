@@ -117,6 +117,7 @@
  "GET /ui/concept-groups",
  "GET /ui/concept-groups/bc-explorer",
  "GET /ui/concept-groups/bc-status",
+ "GET /ui/concept-groups/export/csv",
  "GET /ui/concept_categories",
  "GET /ui/concept_categories/view",
  "GET /ui/concepts",
