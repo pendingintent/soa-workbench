@@ -1,4 +1,6 @@
 from ..errors import REMOTE_PAYLOAD_ERRORS
+import csv
+import io
 import json
 import sqlite3
 import logging
@@ -10,7 +12,12 @@ from typing import List, Optional
 
 import requests
 from fastapi import APIRouter, BackgroundTasks, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import (
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    StreamingResponse,
+)
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
@@ -894,10 +901,13 @@ def unassign_group_from_activity(soa_id: int, activity_id: int, group_id: int):
 # ---------------------------------------------------------------------------
 
 
-@ui_router.get("/ui/concept-groups", response_class=HTMLResponse)
-def ui_list_concept_groups(request: Request):
-    conn = _connect()
-    cur = conn.cursor()
+def _custom_groups_with_members(cur) -> list:
+    """Custom groups in id order, each with its members.
+
+    ``concepts`` are sorted by title and ``surrogates`` (from every
+    SoA) by SoA id then name, as the Custom Concept Groups page and its
+    CSV export show them.
+    """
     cur.execute(
         "SELECT id, concept_group_uid, name, label, description "
         "FROM concept_group WHERE source='custom' OR source IS NULL ORDER BY id"
@@ -942,6 +952,88 @@ def ui_list_concept_groups(request: Request):
             }
             for r in cur.fetchall()
         ]
+    return groups
+
+
+_EXPORT_FIELDS = [
+    "group_uid",
+    "group_name",
+    "group_label",
+    "group_description",
+    "member_type",
+    "member_code",
+    "member_name",
+    "member_label",
+    "soa_name",
+]
+
+
+def _custom_groups_csv_rows(groups: list) -> list:
+    """One row per (group, member), groups by name.
+
+    A group with no members still gets one row with the member
+    columns blank, so the curation team sees every group.
+    """
+    rows = []
+    for g in sorted(groups, key=lambda grp: (grp["name"].casefold(), grp["id"])):
+        group_cols = {
+            "group_uid": g["concept_group_uid"],
+            "group_name": g["name"],
+            "group_label": g["label"] or "",
+            "group_description": g["description"] or "",
+        }
+        members = [
+            {
+                "member_type": "BC",
+                "member_code": c["code"],
+                "member_name": c["title"] or "",
+                "member_label": "",
+                "soa_name": "",
+            }
+            for c in g["concepts"]
+        ] + [
+            {
+                "member_type": "Surrogate",
+                "member_code": s["surrogate_uid"],
+                "member_name": s["name"],
+                "member_label": s["label"] or "",
+                "soa_name": s["soa_name"],
+            }
+            for s in g["surrogates"]
+        ]
+        if not members:
+            members = [dict.fromkeys(_EXPORT_FIELDS[4:], "")]
+        rows.extend({**group_cols, **m} for m in members)
+    return rows
+
+
+@ui_router.get("/ui/concept-groups/export/csv")
+def ui_export_custom_concept_groups_csv():
+    """Download custom groups and their members as CSV (#453)."""
+    conn = _connect()
+    try:
+        groups = _custom_groups_with_members(conn.cursor())
+    finally:
+        conn.close()
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=_EXPORT_FIELDS)
+    writer.writeheader()
+    writer.writerows(_custom_groups_csv_rows(groups))
+    return StreamingResponse(
+        io.BytesIO(out.getvalue().encode("utf-8")),
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": 'attachment; filename="custom_concept_groups.csv"'
+        },
+    )
+
+
+@ui_router.get("/ui/concept-groups", response_class=HTMLResponse)
+def ui_list_concept_groups(request: Request):
+    conn = _connect()
+    cur = conn.cursor()
+    groups = _custom_groups_with_members(cur)
+    for g in groups:
         g["delete_warning"] = _delete_warning(
             cur, g["name"], g["concept_group_uid"], len(g["surrogates"])
         )
