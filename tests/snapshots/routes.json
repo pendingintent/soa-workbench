@@ -112,6 +112,7 @@
  "GET /soa/{soa_id}/usdm_json/{component}",
  "GET /soa/{soa_id}/visits",
  "GET /ui/bc-surrogates",
+ "GET /ui/bc-surrogates/export/csv",
  "GET /ui/bc/unassigned-concepts",
  "GET /ui/bc/unassigned-concepts/export/csv",
  "GET /ui/cdash/terminology",

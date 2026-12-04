@@ -10,12 +10,19 @@ audited with no soa_id; what it does to a study's activities is
 audited in that study's activity_audit.
 """
 
+import csv
+import io
 import logging
 import os
 from typing import Optional
 
 from fastapi import APIRouter, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import (
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    StreamingResponse,
+)
 from fastapi.templating import Jinja2Templates
 
 from ..audit import _record_activity_audit, _record_bc_surrogate_audit
@@ -435,30 +442,92 @@ def unlink_surrogate_from_activity(soa_id: int, activity_id: int, surrogate_id: 
 _PAGE = "/ui/bc-surrogates"
 
 
+def _surrogate_uses(assignments: list) -> list:
+    """[(soa_id, activity)] for each assignment, by soa_id then name.
+
+    The activity is its name, or its uid when the activity is gone
+    (#444). The page (#470) and the CSV (#466) both list uses so.
+    """
+    return sorted(
+        (
+            (soa_id, activity_name or activity_uid)
+            for soa_id, _, _, activity_uid, activity_name in assignments
+        ),
+        key=lambda use: (use[0], use[1].casefold()),
+    )
+
+
+def _surrogates_with_usage(cur) -> list:
+    """Every surrogate with its group name, ``assignments`` (as
+    _surrogate_usage gives them) and ``uses`` (_surrogate_uses)."""
+    surrogates = _list_surrogates(cur)
+    usage = _surrogate_usage(cur)
+    cur.execute("SELECT concept_group_uid, name FROM concept_group")
+    group_names = dict(cur.fetchall())
+    for s in surrogates:
+        s["assignments"] = usage.get(s["surrogate_uid"], [])
+        s["uses"] = _surrogate_uses(s["assignments"])
+        s["group_name"] = group_names.get(s["concept_group_uid"])
+    return surrogates
+
+
+_EXPORT_FIELDS = [
+    "surrogate_uid",
+    "name",
+    "label",
+    "description",
+    "reference",
+    "concept_group_uid",
+    "concept_group_name",
+    "used_in",
+]
+
+
+def _surrogates_csv_rows(surrogates: list) -> list:
+    """One row per surrogate, by name; uses joined as on the page."""
+    return [
+        {
+            "surrogate_uid": s["surrogate_uid"],
+            "name": s["name"],
+            "label": s["label"] or "",
+            "description": s["description"] or "",
+            "reference": s["reference"] or "",
+            "concept_group_uid": s["concept_group_uid"] or "",
+            "concept_group_name": s["group_name"] or "",
+            "used_in": "; ".join(f"{soa_id}: {name}" for soa_id, name in s["uses"]),
+        }
+        for s in sorted(surrogates, key=lambda sur: (sur["name"].casefold(), sur["id"]))
+    ]
+
+
+@ui_router.get("/ui/bc-surrogates/export/csv")
+def ui_export_bc_surrogates_csv():
+    """Download every surrogate and where it is used as CSV (#466)."""
+    conn = _connect()
+    try:
+        surrogates = _surrogates_with_usage(conn.cursor())
+    finally:
+        conn.close()
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=_EXPORT_FIELDS)
+    writer.writeheader()
+    writer.writerows(_surrogates_csv_rows(surrogates))
+    return StreamingResponse(
+        io.BytesIO(out.getvalue().encode("utf-8")),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="bc_surrogates.csv"'},
+    )
+
+
 @ui_router.get("/ui/bc-surrogates", response_class=HTMLResponse)
 def ui_list_bc_surrogates(request: Request):
     conn = _connect()
     try:
-        cur = conn.cursor()
-        surrogates = _list_surrogates(cur)
-        usage = _surrogate_usage(cur)
-        cur.execute("SELECT concept_group_uid, name FROM concept_group")
-        group_names = dict(cur.fetchall())
+        surrogates = _surrogates_with_usage(conn.cursor())
     finally:
         conn.close()
     for s in surrogates:
-        assignments = usage.get(s["surrogate_uid"], [])
-        # One "{soa_id}: {activity}" line per assignment (#470); an
-        # activity that is gone (#444) shows its uid.
-        s["uses"] = sorted(
-            (
-                (soa_id, activity_name or activity_uid)
-                for soa_id, _, _, activity_uid, activity_name in assignments
-            ),
-            key=lambda use: (use[0], use[1].casefold()),
-        )
-        s["group_name"] = group_names.get(s["concept_group_uid"])
-        s["delete_warning"] = _delete_warning(s["name"], assignments)
+        s["delete_warning"] = _delete_warning(s["name"], s["assignments"])
     return templates.TemplateResponse(
         request,
         "bc_surrogates.html",

@@ -120,9 +120,13 @@ def _link(soa_id: int, activity_id: int, surrogate_id: int) -> None:
 
 
 def _surrogate_audit(surrogate_id: int) -> list:
+    """The definition's own audit (no soa_id). Other tests write
+    study-scoped rows with made-up surrogate ids, which must not
+    match."""
     rows = _query(
         "SELECT soa_id, action, before_json, after_json"
-        " FROM biomedical_concept_surrogate_audit WHERE surrogate_id=? ORDER BY id",
+        " FROM biomedical_concept_surrogate_audit"
+        " WHERE soa_id IS NULL AND surrogate_id=? ORDER BY id",
         (surrogate_id,),
     )
     return [
