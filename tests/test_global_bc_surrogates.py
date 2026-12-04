@@ -436,6 +436,54 @@ def test_management_page_lists_surrogates_with_usage_warning():
     assert f"used by 1 activity in 1 study ({study_name})" in r.text
 
 
+def _page_row(uid: str) -> str:
+    """The management page's table row for the surrogate uid."""
+    page = client.get("/ui/bc-surrogates").text
+    start = page.index(f'<span class="obj-uid">{uid}</span>')
+    return page[start : page.index("</tr>", start)]
+
+
+def test_used_in_lists_each_study_and_activity():
+    surrogate = _new_surrogate("Where used")
+    first, second = sorted([_new_soa("First"), _new_soa("Second")])
+    for soa_id, names in (
+        (first, ["Weight", "Vital Signs"]),
+        (second, ["Vital Signs"]),
+    ):
+        for name in names:
+            activity_id, _ = _new_activity(soa_id, name)
+            _link(soa_id, activity_id, surrogate["id"])
+
+    row = _page_row(surrogate["surrogate_uid"])
+
+    lines = [f"{first}: Vital Signs", f"{first}: Weight", f"{second}: Vital Signs"]
+    positions = [row.index(f"<div>{line}</div>") for line in lines]
+    assert positions == sorted(positions)
+    # The count text is gone; the delete warning keeps its own wording.
+    cells = row[: row.index("data-confirm")]
+    assert "activities" not in cells and "studies" not in cells
+
+
+def test_used_in_shows_the_uid_of_a_missing_activity():
+    surrogate = _new_surrogate("Orphan link")
+    soa_id = _new_soa()
+    _exec(
+        "INSERT INTO activity_surrogate (soa_id, activity_uid, surrogate_uid)"
+        " VALUES (?, 'Activity_9999', ?)",
+        (soa_id, surrogate["surrogate_uid"]),
+    )
+
+    assert f"<div>{soa_id}: Activity_9999</div>" in _page_row(
+        surrogate["surrogate_uid"]
+    )
+
+
+def test_unused_surrogate_says_not_used():
+    surrogate = _new_surrogate("Idle")
+
+    assert "Not used" in _page_row(surrogate["surrogate_uid"])
+
+
 def test_management_page_create_update_delete():
     r = client.post(
         "/ui/bc-surrogates/create",

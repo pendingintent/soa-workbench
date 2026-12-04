@@ -63,13 +63,12 @@
       <td><input name="description" value="{{ s.description or '' }}" placeholder="Description" class="am-input-compact" /></td>
       <td><input name="reference" value="{{ s.reference or '' }}" placeholder="https://..." class="am-input-compact" /></td>
       <td>{{ s.group_name or '' }}</td>
-      <td title="{{ s.study_names | join(', ') }}">
-        {% if s.activity_count %}
-        {{ s.activity_count }} activit{{ 'y' if s.activity_count == 1 else 'ies' }}
-        in {{ s.study_names | length }} stud{{ 'y' if s.study_names | length == 1 else 'ies' }}
+      <td>
+        {% for soa_id, activity in s.uses %}
+        <div>{{ soa_id }}: {{ activity }}</div>
         {% else %}
         <span class="am-text-muted">Not used</span>
-        {% endif %}
+        {% endfor %}
       </td>
       <td><button type="submit" class="am-btn am-btn-slate am-btn-sm">Save</button></td>
     </form>
