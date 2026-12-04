@@ -98,68 +98,13 @@
 </details>
 
 <details id="surrogates-section" open class="collapsible">
-<summary>Biomedical Concept Surrogates ({{ surrogates|length }})</summary>
+<summary>Biomedical Concept Surrogates ({{ surrogates|length }} available)</summary>
 <p class="am-fz-85 am-color-666 am-m-0 am-mb-10">
-  Add named placeholders for concepts not yet available in the CDISC Library.
-  Once a CDISC Biomedical Concept is assigned, remove the surrogate.
+  Surrogates are named placeholders for concepts not yet available in the CDISC Library.
+  They are shared by every SoA: define and edit them on the
+  <a href="/ui/bc-surrogates">Biomedical Concept Surrogates</a> page, then assign them
+  to activities above.
 </p>
-
-<div class="fz-create-card fz-create-card-full">
-  <h3>Add Surrogate</h3>
-  <form method="post" action="/ui/soa/{{ soa_id }}/bc-surrogates/create" class="fz-form-2row">
-    <div class="am-field">
-      <label class="am-field-label">Name <span class="am-required">*</span></label>
-      <input name="name" placeholder="e.g. TumorLongestDiameter" required class="fz-version-input" />
-    </div>
-    <div class="am-field">
-      <label class="am-field-label">Label</label>
-      <input name="label" placeholder="Display label (optional)" class="fz-version-input" />
-    </div>
-    <div class="am-field">
-      <label class="am-field-label">Description</label>
-      <input name="description" placeholder="Description (optional)" class="fz-version-input" />
-    </div>
-    <div class="am-field">
-      <label class="am-field-label">Reference URL</label>
-      <input name="reference" placeholder="https://..." class="fz-version-input" />
-    </div>
-    <button type="submit" class="am-btn am-btn-info">Add Surrogate</button>
-  </form>
-</div>
-
-{% if surrogates %}
-<table class="fz-table">
-  <tr class="fz-thead-row">
-    <th>UID</th>
-    <th>Name</th>
-    <th>Label</th>
-    <th>Description</th>
-    <th>Reference</th>
-    <th>Save</th>
-    <th>Delete</th>
-  </tr>
-  {% for s in surrogates %}
-  <tr>
-    <form method="post" action="/ui/soa/{{ soa_id }}/bc-surrogates/{{ s.id }}/update">
-      <td class="fz-td-version"><span class="obj-uid">{{ s.surrogate_uid }}</span></td>
-      <td><input name="name" value="{{ s.name }}" required class="am-input-compact" /></td>
-      <td><input name="label" value="{{ s.label or '' }}" placeholder="Label" class="am-input-compact" /></td>
-      <td><input name="description" value="{{ s.description or '' }}" placeholder="Description" class="am-input-compact" /></td>
-      <td><input name="reference" value="{{ s.reference or '' }}" placeholder="https://..." class="am-input-compact" /></td>
-      <td><button type="submit" class="am-btn am-btn-slate am-btn-sm">Save</button></td>
-    </form>
-    <td>
-      <form method="post" action="/ui/soa/{{ soa_id }}/bc-surrogates/{{ s.id }}/delete" class="fz-inline-form">
-        <button type="submit" class="am-btn am-btn-danger am-btn-sm">Delete</button>
-      </form>
-    </td>
-  </tr>
-  {% endfor %}
-</table>
-{% else %}
-<p class="fz-no-data">No surrogates defined yet.</p>
-{% endif %}
-
 </details>
 
 <script>

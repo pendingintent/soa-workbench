@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% block content %}
+
+<div class="am-mb-12">
+  <a href="/" class="am-back-link">&larr; Home</a>
+</div>
+
+<hr class="fz-section-divider" />
+
+<h2 class="am-page-title">Biomedical Concept Surrogates</h2>
+<p class="am-fz-90 am-text-mid">
+  Named placeholders for concepts not yet available in the CDISC Library.
+  Surrogates are global (not SOA-specific): define one here, then assign it
+  to activities in any SoA. Once a CDISC Biomedical Concept is available,
+  assign it and remove the surrogate.
+</p>
+
+<hr class="fz-section-divider" />
+
+<div class="fz-create-card fz-create-card-full">
+  <h3>New Surrogate</h3>
+  <form method="post" action="/ui/bc-surrogates/create" class="fz-form-2row">
+    <div class="am-field">
+      <label class="am-field-label">Name <span class="am-required">*</span></label>
+      <input name="name" placeholder="e.g. TumorLongestDiameter" required class="fz-version-input" />
+    </div>
+    <div class="am-field">
+      <label class="am-field-label">Label</label>
+      <input name="label" placeholder="Display label (optional)" class="fz-version-input" />
+    </div>
+    <div class="am-field">
+      <label class="am-field-label">Description</label>
+      <input name="description" placeholder="Description (optional)" class="fz-version-input" />
+    </div>
+    <div class="am-field">
+      <label class="am-field-label">Reference URL</label>
+      <input name="reference" placeholder="https://..." class="fz-version-input" />
+    </div>
+    <button type="submit" class="am-btn am-btn-info">Create Surrogate</button>
+  </form>
+</div>
+
+<h3 class="fz-section-heading">Surrogates ({{ surrogates|length }})</h3>
+
+<table class="fz-table">
+  <tr class="fz-thead-row">
+    <th>UID</th>
+    <th>Name</th>
+    <th>Label</th>
+    <th>Description</th>
+    <th>Reference</th>
+    <th>Concept Group</th>
+    <th>Used in</th>
+    <th>Save</th>
+    <th>Delete</th>
+  </tr>
+  {% for s in surrogates %}
+  <tr>
+    <form method="post" action="/ui/bc-surrogates/{{ s.id }}/update">
+      <td class="fz-td-version"><span class="obj-uid">{{ s.surrogate_uid }}</span></td>
+      <td><input name="name" value="{{ s.name }}" required class="am-input-compact" /></td>
+      <td><input name="label" value="{{ s.label or '' }}" placeholder="Label" class="am-input-compact" /></td>
+      <td><input name="description" value="{{ s.description or '' }}" placeholder="Description" class="am-input-compact" /></td>
+      <td><input name="reference" value="{{ s.reference or '' }}" placeholder="https://..." class="am-input-compact" /></td>
+      <td>{{ s.group_name or '' }}</td>
+      <td title="{{ s.study_names | join(', ') }}">
+        {% if s.activity_count %}
+        {{ s.activity_count }} activit{{ 'y' if s.activity_count == 1 else 'ies' }}
+        in {{ s.study_names | length }} stud{{ 'y' if s.study_names | length == 1 else 'ies' }}
+        {% else %}
+        <span class="am-text-muted">Not used</span>
+        {% endif %}
+      </td>
+      <td><button type="submit" class="am-btn am-btn-slate am-btn-sm">Save</button></td>
+    </form>
+    <td class="am-td-center">
+      <form method="post" action="/ui/bc-surrogates/{{ s.id }}/delete" class="fz-inline-form"
+            data-confirm="{{ s.delete_warning }}" onsubmit="return confirm(this.dataset.confirm);">
+        <button type="submit" class="am-btn am-btn-danger am-btn-xs">&times;</button>
+      </form>
+    </td>
+  </tr>
+  {% else %}
+  <tr class="fz-empty-row"><td colspan="9">No surrogates defined yet.</td></tr>
+  {% endfor %}
+</table>
+
+{% endblock %}

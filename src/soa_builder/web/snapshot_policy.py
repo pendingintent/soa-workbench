@@ -61,7 +61,6 @@ NOT_VERSIONED = {
     "amendment_geographic_scope": "amendment metadata",
     "amendment_governance_date": "amendment metadata",
     "amendment_subject_enrollment": "amendment metadata",
-    "biomedical_concept_surrogate": "captured for diffs only, not restored",
     "condition_assignment": "study design metadata",
     "document_content_reference": "protocol document metadata",
     "estimand": "study design metadata",

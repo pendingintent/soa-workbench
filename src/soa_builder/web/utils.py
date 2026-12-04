@@ -620,6 +620,56 @@ def reserve_concept_group_uid(cur: Any, uid: str) -> None:
     )
 
 
+BC_SURROGATE_UID_PREFIX = "BiomedicalConceptSurrogate_"
+# Tables whose surrogate_uid column holds a BC surrogate uid.
+BC_SURROGATE_UID_TABLES = ("biomedical_concept_surrogate", "activity_surrogate")
+
+
+def _bc_surrogate_uid_seed(cur: Any) -> int:
+    """Highest surrogate number in use, in a table or the audit trail.
+
+    The audit is scanned so a deleted surrogate's number, recorded
+    only there, is never issued again.
+    """
+    best = 0
+    for table in BC_SURROGATE_UID_TABLES:
+        cur.execute(
+            f"SELECT DISTINCT surrogate_uid FROM {table}"
+            " WHERE surrogate_uid LIKE 'BiomedicalConceptSurrogate_%'"
+        )
+        best = max(best, _max_numeric_suffix(cur.fetchall(), BC_SURROGATE_UID_PREFIX))
+    cur.execute(
+        "SELECT before_json, after_json FROM biomedical_concept_surrogate_audit"
+    )
+    audited = []
+    for raw_values in cur.fetchall():
+        for raw in raw_values:
+            if not raw:
+                continue
+            try:
+                audited.append((json.loads(raw).get("surrogate_uid"),))
+            except MALFORMED_JSON_ERRORS:
+                continue
+    return max(best, _max_numeric_suffix(audited, BC_SURROGATE_UID_PREFIX))
+
+
+def get_next_bc_surrogate_uid(cur: Any) -> str:
+    """Next BiomedicalConceptSurrogate_N, never reusing a number (#467).
+
+    Surrogates are shared by every study, so the counter is
+    workbench-wide, like get_next_concept_group_uid.
+    """
+    return _next_global_uid(cur, BC_SURROGATE_UID_PREFIX, _bc_surrogate_uid_seed(cur))
+
+
+def reserve_bc_surrogate_uid(cur: Any, uid: str) -> None:
+    """Keep uid from being issued again, e.g. one a bundle brought in."""
+    floor = _max_numeric_suffix([(uid,)], BC_SURROGATE_UID_PREFIX)
+    _sync_global_uid_counter(
+        cur, BC_SURROGATE_UID_PREFIX, max(floor, _bc_surrogate_uid_seed(cur))
+    )
+
+
 ENCOUNTER_UID_PREFIX = "Encounter_"
 INSTANCE_UID_PREFIX = "ScheduledActivityInstance_"
 

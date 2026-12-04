@@ -90,8 +90,8 @@ def _new_activity(soa_id: int, name: str) -> tuple:
     return activity_id, activity_uid
 
 
-def _new_surrogate(soa_id: int, name: str = "Pain score") -> tuple:
-    r = client.post(f"/soa/{soa_id}/bc-surrogates", json={"name": name})
+def _new_surrogate(name: str = "Pain score") -> tuple:
+    r = client.post("/bc-surrogates", json={"name": name})
     assert r.status_code == 200, r.text
     return r.json()["id"], r.json()["surrogate_uid"]
 
@@ -150,7 +150,7 @@ PATHS = pytest.mark.parametrize(
 def test_link_and_unlink_are_audited(link, unlink):
     soa_id = _new_soa()
     activity_id, _ = _new_activity(soa_id, "Assessment")
-    surrogate_id, surrogate_uid = _new_surrogate(soa_id)
+    surrogate_id, surrogate_uid = _new_surrogate()
 
     link(soa_id, activity_id, surrogate_id, surrogate_uid)
     unlink(soa_id, activity_id, surrogate_id, surrogate_uid)
@@ -177,7 +177,7 @@ def test_link_and_unlink_are_audited(link, unlink):
 def test_no_change_records_nothing(link, unlink):
     soa_id = _new_soa()
     activity_id, _ = _new_activity(soa_id, "Assessment")
-    surrogate_id, surrogate_uid = _new_surrogate(soa_id)
+    surrogate_id, surrogate_uid = _new_surrogate()
 
     unlink(soa_id, activity_id, surrogate_id, surrogate_uid)  # not linked
     link(soa_id, activity_id, surrogate_id, surrogate_uid)
@@ -189,7 +189,7 @@ def test_no_change_records_nothing(link, unlink):
 def test_unlink_records_the_group_that_added_the_surrogate():
     soa_id = _new_soa()
     activity_id, activity_uid = _new_activity(soa_id, "Grouped")
-    surrogate_id, surrogate_uid = _new_surrogate(soa_id)
+    surrogate_id, surrogate_uid = _new_surrogate()
     _exec(
         "INSERT INTO activity_surrogate (soa_id, activity_uid, surrogate_uid,"
         " concept_group_uid) VALUES (?,?,?,?)",
@@ -205,13 +205,13 @@ def test_unlink_records_the_group_that_added_the_surrogate():
     )
 
 
-def _delete_api(soa_id: int, surrogate_id: int) -> int:
-    return client.delete(f"/soa/{soa_id}/bc-surrogates/{surrogate_id}").status_code
+def _delete_api(surrogate_id: int) -> int:
+    return client.delete(f"/bc-surrogates/{surrogate_id}").status_code
 
 
-def _delete_ui(soa_id: int, surrogate_id: int) -> int:
+def _delete_ui(surrogate_id: int) -> int:
     return client.post(
-        f"/ui/soa/{soa_id}/bc-surrogates/{surrogate_id}/delete",
+        f"/ui/bc-surrogates/{surrogate_id}/delete",
         follow_redirects=False,
     ).status_code
 
@@ -221,11 +221,11 @@ def test_delete_audits_each_linked_activity(delete):
     soa_id = _new_soa()
     first_id, first_uid = _new_activity(soa_id, "First")
     second_id, second_uid = _new_activity(soa_id, "Second")
-    surrogate_id, surrogate_uid = _new_surrogate(soa_id)
+    surrogate_id, surrogate_uid = _new_surrogate()
     for activity_id in (first_id, second_id):
         _link_api(soa_id, activity_id, surrogate_id, surrogate_uid)
 
-    assert delete(soa_id, surrogate_id) in (200, 303)
+    assert delete(surrogate_id) in (200, 303)
 
     removed = {
         "surrogate_uid": surrogate_uid,
@@ -239,18 +239,23 @@ def test_delete_audits_each_linked_activity(delete):
             removed,
             None,
         )
+    # Surrogates are global (#467): the delete entry has no soa_id and
+    # names every study's activities it was removed from.
     ((before,),) = _query(
         "SELECT before_json FROM biomedical_concept_surrogate_audit"
-        " WHERE soa_id=? AND surrogate_id=? AND action='delete'",
-        (soa_id, surrogate_id),
+        " WHERE soa_id IS NULL AND surrogate_id=? AND action='delete'",
+        (surrogate_id,),
     )
-    assert json.loads(before)["activity_uids"] == sorted([first_uid, second_uid])
+    assert json.loads(before)["activities"] == [
+        {"soa_id": soa_id, "activity_uid": uid}
+        for uid in sorted([first_uid, second_uid])
+    ]
 
 
 def test_failed_delete_leaves_links_and_no_audit(monkeypatch):
     soa_id = _new_soa()
     activity_id, _ = _new_activity(soa_id, "Kept")
-    surrogate_id, surrogate_uid = _new_surrogate(soa_id)
+    surrogate_id, surrogate_uid = _new_surrogate()
     _link_api(soa_id, activity_id, surrogate_id, surrogate_uid)
 
     def _fail(*_args, **_kwargs):
@@ -260,9 +265,7 @@ def test_failed_delete_leaves_links_and_no_audit(monkeypatch):
     # per-activity entries: failing it must roll all of them back.
     monkeypatch.setattr(bc_surrogates, "_record_bc_surrogate_audit", _fail)
     failing = TestClient(app, raise_server_exceptions=False)
-    assert (
-        failing.delete(f"/soa/{soa_id}/bc-surrogates/{surrogate_id}").status_code == 500
-    )
+    assert failing.delete(f"/bc-surrogates/{surrogate_id}").status_code == 500
 
     assert _query(
         "SELECT COUNT(*) FROM activity_surrogate WHERE soa_id=? AND surrogate_uid=?",
@@ -281,26 +284,26 @@ def test_surrogate_audit_joins_the_transaction(monkeypatch, path):
         return real(*args, **kwargs)
 
     monkeypatch.setattr(bc_surrogates, "_record_bc_surrogate_audit", _spy)
-    soa_id = _new_soa()
     if path == "api":
-        surrogate_id, _ = _new_surrogate(soa_id)
-        client.patch(f"/soa/{soa_id}/bc-surrogates/{surrogate_id}", json={"label": "L"})
-        _delete_api(soa_id, surrogate_id)
+        surrogate_id, _ = _new_surrogate()
+        client.patch(f"/bc-surrogates/{surrogate_id}", json={"label": "L"})
+        _delete_api(surrogate_id)
     else:
+        name = f"Ui surrogate {uuid.uuid4().hex[:8]}"
         client.post(
-            f"/ui/soa/{soa_id}/bc-surrogates/create",
-            data={"name": "Ui surrogate"},
+            "/ui/bc-surrogates/create",
+            data={"name": name},
             follow_redirects=False,
         )
         ((surrogate_id,),) = _query(
-            "SELECT id FROM biomedical_concept_surrogate WHERE soa_id=?", (soa_id,)
+            "SELECT id FROM biomedical_concept_surrogate WHERE name=?", (name,)
         )
         client.post(
-            f"/ui/soa/{soa_id}/bc-surrogates/{surrogate_id}/update",
+            f"/ui/bc-surrogates/{surrogate_id}/update",
             data={"name": "Renamed"},
             follow_redirects=False,
         )
-        _delete_ui(soa_id, surrogate_id)
+        _delete_ui(surrogate_id)
 
     assert [action for action, _ in calls] == ["create", "update", "delete"]
     assert all(cur is not None for _, cur in calls)

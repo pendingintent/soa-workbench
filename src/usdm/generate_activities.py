@@ -83,9 +83,14 @@ def build_usdm_activities(soa_id: int) -> List[Dict[str, Any]]:
             if cat_id:
                 act_category_map.setdefault(act_uid, []).append(cat_id)
 
-    # Pre-fetch surrogate mappings
+    # Pre-fetch surrogate mappings. Only surrogates that exist: an
+    # assignment restored by a rollback can outlive its surrogate, and
+    # bcSurrogateIds must name entries of StudyVersion.bcSurrogates.
     cur.execute(
-        "SELECT activity_uid, surrogate_uid FROM activity_surrogate WHERE soa_id=?",
+        "SELECT asr.activity_uid, asr.surrogate_uid FROM activity_surrogate asr"
+        " JOIN biomedical_concept_surrogate bcs"
+        " ON bcs.surrogate_uid=asr.surrogate_uid"
+        " WHERE asr.soa_id=? ORDER BY asr.id",
         (soa_id,),
     )
     surrogate_map: dict[str, list[str]] = {}

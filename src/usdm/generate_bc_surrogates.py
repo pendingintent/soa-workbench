@@ -14,6 +14,10 @@ def build_usdm_bc_surrogates(soa_id: int) -> List[Dict[str, Any]]:
     """
     Build USDM BiomedicalConceptSurrogate-Output objects for the given SOA.
 
+    Surrogates are shared by every study (#467); a study's
+    StudyVersion.bcSurrogates lists the ones assigned to its
+    activities.
+
     USDM BiomedicalConceptSurrogate-Output:
       - id: string
       - name: string
@@ -32,8 +36,7 @@ def build_usdm_bc_surrogates(soa_id: int) -> List[Dict[str, Any]]:
         "FROM biomedical_concept_surrogate bcs "
         "INNER JOIN activity_surrogate asr "
         "ON bcs.surrogate_uid = asr.surrogate_uid "
-        "AND bcs.soa_id = asr.soa_id "
-        "WHERE bcs.soa_id=? ORDER BY bcs.id",
+        "WHERE asr.soa_id=? ORDER BY bcs.id",
         (soa_id,),
     )
     rows = cur.fetchall()

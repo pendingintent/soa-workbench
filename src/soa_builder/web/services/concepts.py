@@ -1105,12 +1105,16 @@ def _get_bc_categories_for_cell(soa_id: int, activity_id: int):
 
 
 def _get_activity_surrogates(soa_id: int, activity_id: int):
-    """Return (surrogates, selected_surrogate_list, selected_surrogate_uids) for concepts_cell render."""
+    """Return (surrogates, selected_surrogate_list, selected_surrogate_uids) for concepts_cell render.
+
+    ``surrogates`` is every surrogate on the workbench: they are
+    shared by all studies (#467).
+    """
     conn = _connect()
     cur = conn.cursor()
     cur.execute(
-        "SELECT id, surrogate_uid, name, label FROM biomedical_concept_surrogate WHERE soa_id=? ORDER BY id",
-        (soa_id,),
+        "SELECT id, surrogate_uid, name, label"
+        " FROM biomedical_concept_surrogate ORDER BY id"
     )
     surrogates = [
         {"id": r[0], "surrogate_uid": r[1], "name": r[2], "label": r[3]}
@@ -1119,7 +1123,7 @@ def _get_activity_surrogates(soa_id: int, activity_id: int):
     cur.execute(
         "SELECT bcs.id, bcs.surrogate_uid, bcs.name, bcs.label "
         "FROM activity_surrogate asr "
-        "JOIN biomedical_concept_surrogate bcs ON bcs.surrogate_uid=asr.surrogate_uid AND bcs.soa_id=asr.soa_id "
+        "JOIN biomedical_concept_surrogate bcs ON bcs.surrogate_uid=asr.surrogate_uid "
         "JOIN activity a ON a.activity_uid=asr.activity_uid AND a.soa_id=asr.soa_id "
         "WHERE asr.soa_id=? AND a.id=?",
         (soa_id, activity_id),

@@ -78,11 +78,11 @@ def _group_state(cur, uid: str) -> Optional[dict]:
     )
     concepts = [r[0] for r in cur.fetchall()]
     cur.execute(
-        "SELECT soa_id, surrogate_uid FROM biomedical_concept_surrogate"
-        " WHERE concept_group_uid=? ORDER BY soa_id, surrogate_uid",
+        "SELECT surrogate_uid FROM biomedical_concept_surrogate"
+        " WHERE concept_group_uid=? ORDER BY surrogate_uid",
         (uid,),
     )
-    surrogates = [{"soa_id": s, "surrogate_uid": u} for s, u in cur.fetchall()]
+    surrogates = [r[0] for r in cur.fetchall()]
     return {
         "concept_group_uid": uid,
         "name": row[0],
@@ -288,26 +288,27 @@ def _audit_group_delete(
             cur=cur,
         )
     cur.execute(
-        "SELECT id, soa_id, surrogate_uid, name FROM biomedical_concept_surrogate"
+        "SELECT id, surrogate_uid, name FROM biomedical_concept_surrogate"
         " WHERE concept_group_uid=? ORDER BY id",
         (uid,),
     )
     members = cur.fetchall()
-    for surrogate_id, soa_id, surrogate_uid, surrogate_name in members:
+    for surrogate_id, surrogate_uid, surrogate_name in members:
         row = {
             "id": surrogate_id,
             "surrogate_uid": surrogate_uid,
             "name": surrogate_name,
         }
+        # Surrogates are global (#467): the change is to no one study.
         _record_bc_surrogate_audit(
-            soa_id,
+            None,
             "update",
             surrogate_id,
             before={**row, "concept_group_uid": uid},
             after={**row, "concept_group_uid": None},
             cur=cur,
         )
-    affected = sorted({soa_id for soa_id, _ in usage} | {m[1] for m in members})
+    affected = sorted({soa_id for soa_id, _ in usage})
     _record_concept_group_audit(
         "delete",
         group_id,
@@ -506,11 +507,11 @@ def _expand_group_to_activity(
         _upsert_biomedical_concept(cur, soa_id, concept_uid, title, code)
         added += 1
 
-    # Also insert surrogates that belong to this group
+    # Also insert the group's surrogates; they are global (#467)
     cur.execute(
         "SELECT surrogate_uid FROM biomedical_concept_surrogate "
-        "WHERE concept_group_uid=? AND soa_id=?",
-        (group_uid, soa_id),
+        "WHERE concept_group_uid=? ORDER BY id",
+        (group_uid,),
     )
     surrogate_rows = cur.fetchall()
     for (surrogate_uid,) in surrogate_rows:
@@ -904,9 +905,10 @@ def unassign_group_from_activity(soa_id: int, activity_id: int, group_id: int):
 def _custom_groups_with_members(cur) -> list:
     """Custom groups in id order, each with its members.
 
-    ``concepts`` are sorted by title and ``surrogates`` (from every
-    SoA) by SoA id then name, as the Custom Concept Groups page and its
-    CSV export show them.
+    ``concepts`` are sorted by title and ``surrogates`` by name, as
+    the Custom Concept Groups page and its CSV export show them.
+    Surrogates are global (#467); each lists the names of the studies
+    that assign it (``used_in_soas``).
     """
     cur.execute(
         "SELECT id, concept_group_uid, name, label, description "
@@ -931,28 +933,33 @@ def _custom_groups_with_members(cur) -> list:
             (g["concept_group_uid"],),
         )
         g["concepts"] = [{"code": r[0], "title": r[1]} for r in cur.fetchall()]
-        # Surrogates assigned to this group (from all SOAs)
+        # The group's member surrogates
         cur.execute(
-            "SELECT bcs.id, bcs.soa_id, bcs.surrogate_uid, bcs.name, bcs.label, "
-            "s.name AS soa_name "
-            "FROM biomedical_concept_surrogate bcs "
-            "JOIN soa s ON s.id=bcs.soa_id "
-            "WHERE bcs.concept_group_uid=? "
-            "ORDER BY bcs.soa_id, bcs.name COLLATE NOCASE",
+            "SELECT id, surrogate_uid, name, label "
+            "FROM biomedical_concept_surrogate "
+            "WHERE concept_group_uid=? "
+            "ORDER BY name COLLATE NOCASE, id",
             (g["concept_group_uid"],),
         )
         g["surrogates"] = [
-            {
-                "id": r[0],
-                "soa_id": r[1],
-                "surrogate_uid": r[2],
-                "name": r[3],
-                "label": r[4],
-                "soa_name": r[5],
-            }
+            {"id": r[0], "surrogate_uid": r[1], "name": r[2], "label": r[3]}
             for r in cur.fetchall()
         ]
+        for surrogate in g["surrogates"]:
+            surrogate["used_in_soas"] = _studies_using_surrogate(
+                cur, surrogate["surrogate_uid"]
+            )
     return groups
+
+
+def _studies_using_surrogate(cur, surrogate_uid: str) -> list:
+    """Names of the studies that assign the surrogate to an activity."""
+    cur.execute(
+        "SELECT DISTINCT s.name FROM activity_surrogate asr"
+        " JOIN soa s ON s.id=asr.soa_id WHERE asr.surrogate_uid=?",
+        (surrogate_uid,),
+    )
+    return sorted((r[0] or "" for r in cur.fetchall()), key=str.casefold)
 
 
 _EXPORT_FIELDS = [
@@ -964,7 +971,7 @@ _EXPORT_FIELDS = [
     "member_code",
     "member_name",
     "member_label",
-    "soa_name",
+    "used_in_soas",
 ]
 
 
@@ -988,7 +995,7 @@ def _custom_groups_csv_rows(groups: list) -> list:
                 "member_code": c["code"],
                 "member_name": c["title"] or "",
                 "member_label": "",
-                "soa_name": "",
+                "used_in_soas": "",
             }
             for c in g["concepts"]
         ] + [
@@ -997,7 +1004,7 @@ def _custom_groups_csv_rows(groups: list) -> list:
                 "member_code": s["surrogate_uid"],
                 "member_name": s["name"],
                 "member_label": s["label"] or "",
-                "soa_name": s["soa_name"],
+                "used_in_soas": "; ".join(s["used_in_soas"]),
             }
             for s in g["surrogates"]
         ]
@@ -1038,24 +1045,15 @@ def ui_list_concept_groups(request: Request):
             cur, g["name"], g["concept_group_uid"], len(g["surrogates"])
         )
 
-    # All surrogates (all SOAs) not yet assigned to any group, for add dropdown
+    # Surrogates not yet in any group, for the add dropdown
     cur.execute(
-        "SELECT bcs.id, bcs.soa_id, bcs.surrogate_uid, bcs.name, bcs.label, "
-        "s.name AS soa_name "
-        "FROM biomedical_concept_surrogate bcs "
-        "JOIN soa s ON s.id=bcs.soa_id "
-        "WHERE bcs.concept_group_uid IS NULL "
-        "ORDER BY s.name COLLATE NOCASE, bcs.name COLLATE NOCASE"
+        "SELECT id, surrogate_uid, name, label "
+        "FROM biomedical_concept_surrogate "
+        "WHERE concept_group_uid IS NULL "
+        "ORDER BY name COLLATE NOCASE, id"
     )
     all_unassigned_surrogates = [
-        {
-            "id": r[0],
-            "soa_id": r[1],
-            "surrogate_uid": r[2],
-            "name": r[3],
-            "label": r[4],
-            "soa_name": r[5],
-        }
+        {"id": r[0], "surrogate_uid": r[1], "name": r[2], "label": r[3]}
         for r in cur.fetchall()
     ]
     conn.close()
@@ -1284,20 +1282,21 @@ def _set_surrogate_group(
     action: str,
 ) -> None:
     """Move a surrogate into (new_uid) or out of (None) group_uid,
-    and audit it in the group and in the surrogate's study.
+    and audit it in the group and in the surrogate's own audit
+    (no soa_id: surrogates are global, #467).
 
     Removing only applies to a surrogate in this group; a surrogate
     that is not changes nothing.
     """
     cur.execute(
-        "SELECT soa_id, surrogate_uid, name, concept_group_uid"
+        "SELECT surrogate_uid, name, concept_group_uid"
         " FROM biomedical_concept_surrogate WHERE id=?",
         (surrogate_id,),
     )
     row = cur.fetchone()
     if not row:
         raise HTTPException(404, "Surrogate not found")
-    soa_id, surrogate_uid, surrogate_name, old_uid = row
+    surrogate_uid, surrogate_name, old_uid = row
     if old_uid == new_uid or (new_uid is None and old_uid != group_uid):
         return
     before_group = _group_state(cur, group_uid)
@@ -1311,7 +1310,7 @@ def _set_surrogate_group(
         "name": surrogate_name,
     }
     _record_bc_surrogate_audit(
-        soa_id,
+        None,
         "update",
         surrogate_id,
         before={**surrogate, "concept_group_uid": old_uid},

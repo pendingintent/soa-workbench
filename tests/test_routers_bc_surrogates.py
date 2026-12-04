@@ -1,4 +1,8 @@
-"""Tests for bc_surrogates router endpoints."""
+"""Tests for bc_surrogates router endpoints.
+
+Surrogate definitions are global (/bc-surrogates, #467); assigning one
+to an activity is per study.
+"""
 
 from fastapi.testclient import TestClient
 
@@ -32,9 +36,8 @@ def test_list_bc_surrogates_empty():
 
 
 def test_create_bc_surrogate():
-    soa_id = _make_soa()
     r = client.post(
-        f"/soa/{soa_id}/bc-surrogates",
+        "/bc-surrogates",
         json={"name": "TumorLength", "label": "Tumor longest diameter"},
     )
     assert r.status_code == 200
@@ -46,9 +49,8 @@ def test_create_bc_surrogate():
 
 
 def test_create_bc_surrogate_uid_monotonic():
-    soa_id = _make_soa()
-    r1 = client.post(f"/soa/{soa_id}/bc-surrogates", json={"name": "S1"})
-    r2 = client.post(f"/soa/{soa_id}/bc-surrogates", json={"name": "S2"})
+    r1 = client.post("/bc-surrogates", json={"name": "S1"})
+    r2 = client.post("/bc-surrogates", json={"name": "S2"})
     uid1 = r1.json()["surrogate_uid"]
     uid2 = r2.json()["surrogate_uid"]
     n1 = int(uid1.split("_")[-1])
@@ -57,10 +59,9 @@ def test_create_bc_surrogate_uid_monotonic():
 
 
 def test_list_bc_surrogates():
-    soa_id = _make_soa()
-    client.post(f"/soa/{soa_id}/bc-surrogates", json={"name": "Alpha"})
-    client.post(f"/soa/{soa_id}/bc-surrogates", json={"name": "Beta"})
-    r = client.get(f"/soa/{soa_id}/bc-surrogates")
+    client.post("/bc-surrogates", json={"name": "Alpha"})
+    client.post("/bc-surrogates", json={"name": "Beta"})
+    r = client.get("/bc-surrogates")
     assert r.status_code == 200
     names = [s["name"] for s in r.json()]
     assert "Alpha" in names
@@ -68,15 +69,14 @@ def test_list_bc_surrogates():
 
 
 def test_update_bc_surrogate():
-    soa_id = _make_soa()
     create_r = client.post(
-        f"/soa/{soa_id}/bc-surrogates",
+        "/bc-surrogates",
         json={"name": "OldName", "label": "Old Label"},
     )
     sur_id = create_r.json()["id"]
 
     r = client.patch(
-        f"/soa/{soa_id}/bc-surrogates/{sur_id}",
+        f"/bc-surrogates/{sur_id}",
         json={
             "name": "NewName",
             "label": "New Label",
@@ -91,34 +91,30 @@ def test_update_bc_surrogate():
 
 
 def test_delete_bc_surrogate():
-    soa_id = _make_soa()
-    create_r = client.post(f"/soa/{soa_id}/bc-surrogates", json={"name": "ToDelete"})
+    create_r = client.post("/bc-surrogates", json={"name": "ToDelete"})
     sur_id = create_r.json()["id"]
 
-    r = client.delete(f"/soa/{soa_id}/bc-surrogates/{sur_id}")
+    r = client.delete(f"/bc-surrogates/{sur_id}")
     assert r.status_code == 200
     assert r.json()["deleted"] is True
 
     # Should be gone from list
-    list_r = client.get(f"/soa/{soa_id}/bc-surrogates")
+    list_r = client.get("/bc-surrogates")
     assert all(s["id"] != sur_id for s in list_r.json())
 
 
 def test_create_surrogate_missing_name():
-    soa_id = _make_soa()
-    r = client.post(f"/soa/{soa_id}/bc-surrogates", json={"label": "No name"})
+    r = client.post("/bc-surrogates", json={"label": "No name"})
     assert r.status_code == 422
 
 
 def test_surrogate_not_found_on_update():
-    soa_id = _make_soa()
-    r = client.patch(f"/soa/{soa_id}/bc-surrogates/99999", json={"name": "X"})
+    r = client.patch("/bc-surrogates/99999", json={"name": "X"})
     assert r.status_code == 404
 
 
 def test_surrogate_not_found_on_delete():
-    soa_id = _make_soa()
-    r = client.delete(f"/soa/{soa_id}/bc-surrogates/99999")
+    r = client.delete("/bc-surrogates/99999")
     assert r.status_code == 404
 
 
@@ -130,7 +126,7 @@ def test_surrogate_not_found_on_delete():
 def test_link_surrogate_to_activity():
     soa_id = _make_soa()
     act_id = _make_activity(soa_id)
-    create_r = client.post(f"/soa/{soa_id}/bc-surrogates", json={"name": "SurrA"})
+    create_r = client.post("/bc-surrogates", json={"name": "SurrA"})
     sur_id = create_r.json()["id"]
 
     r = client.post(f"/soa/{soa_id}/activities/{act_id}/bc-surrogates/{sur_id}")
@@ -143,7 +139,7 @@ def test_link_surrogate_to_activity():
 def test_link_surrogate_idempotent():
     soa_id = _make_soa()
     act_id = _make_activity(soa_id)
-    create_r = client.post(f"/soa/{soa_id}/bc-surrogates", json={"name": "SurrB"})
+    create_r = client.post("/bc-surrogates", json={"name": "SurrB"})
     sur_id = create_r.json()["id"]
 
     client.post(f"/soa/{soa_id}/activities/{act_id}/bc-surrogates/{sur_id}")
@@ -155,7 +151,7 @@ def test_link_surrogate_idempotent():
 def test_unlink_surrogate_from_activity():
     soa_id = _make_soa()
     act_id = _make_activity(soa_id)
-    create_r = client.post(f"/soa/{soa_id}/bc-surrogates", json={"name": "SurrC"})
+    create_r = client.post("/bc-surrogates", json={"name": "SurrC"})
     sur_id = create_r.json()["id"]
 
     client.post(f"/soa/{soa_id}/activities/{act_id}/bc-surrogates/{sur_id}")
@@ -167,12 +163,12 @@ def test_unlink_surrogate_from_activity():
 def test_delete_surrogate_removes_activity_links():
     soa_id = _make_soa()
     act_id = _make_activity(soa_id)
-    create_r = client.post(f"/soa/{soa_id}/bc-surrogates", json={"name": "SurrD"})
+    create_r = client.post("/bc-surrogates", json={"name": "SurrD"})
     sur_id = create_r.json()["id"]
     sur_uid = create_r.json()["surrogate_uid"]
 
     client.post(f"/soa/{soa_id}/activities/{act_id}/bc-surrogates/{sur_id}")
-    client.delete(f"/soa/{soa_id}/bc-surrogates/{sur_id}")
+    client.delete(f"/bc-surrogates/{sur_id}")
 
     # After delete, re-query activity — the link should be gone
     # Verify via USDM output
@@ -194,7 +190,7 @@ def test_surrogate_appears_in_usdm_output():
 
     # Create surrogate and link to activity
     create_r = client.post(
-        f"/soa/{soa_id}/bc-surrogates",
+        "/bc-surrogates",
         json={"name": "PupilDilation", "label": "Pupil dilation measurement"},
     )
     sur = create_r.json()
@@ -226,9 +222,7 @@ def test_unlinked_surrogate_excluded_from_usdm_output():
     soa_id = _make_soa()
     act_id = _make_activity(soa_id, "SoA Activity")
 
-    create_r = client.post(
-        f"/soa/{soa_id}/bc-surrogates", json={"name": "OrphanSurrogate"}
-    )
+    create_r = client.post("/bc-surrogates", json={"name": "OrphanSurrogate"})
     sur_id = create_r.json()["id"]
     sur_uid = create_r.json()["surrogate_uid"]
 

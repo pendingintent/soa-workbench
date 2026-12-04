@@ -190,7 +190,7 @@
       <div class="am-lib-stack-list" style="gap:3px;">
         {% for s in g.surrogates %}
         <span class="am-lib-surrogate-chip">
-          <span title="SOA: {{ s.soa_name }} | {{ s.surrogate_uid }}">[{{ s.soa_name }}] {{ s.label or s.name }}</span>
+          <span title="{{ s.surrogate_uid }}{% if s.used_in_soas %} | Used in: {{ s.used_in_soas | join(', ') }}{% endif %}">{{ s.label or s.name }}</span>
           <form action="/ui/concept-groups/{{ g.id }}/surrogates/remove" method="post" class="am-inline-form">
             <input type="hidden" name="surrogate_id" value="{{ s.id }}" />
             <button type="submit" class="am-lib-remove-btn" title="Remove">×</button>
@@ -213,7 +213,7 @@
             <select name="surrogate_id" class="am-select-compact am-maxw-340">
               <option value="" disabled selected>Select surrogate...</option>
               {% for s in _available_for_group %}
-              <option value="{{ s.id }}">[{{ s.soa_name }}] {{ s.label or s.name }}</option>
+              <option value="{{ s.id }}">{{ s.label or s.name }} ({{ s.surrogate_uid }})</option>
               {% endfor %}
             </select>
           </div>

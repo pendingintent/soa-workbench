@@ -6,8 +6,11 @@ study data. Each change is recorded twice over:
 - concept_group_audit (workbench-level, no soa_id) records what
   happened to the group itself;
 - each affected study records what changed in it: activity_audit
-  (add_concept_group / remove_concept_group, one entry per activity)
-  and biomedical_concept_surrogate_audit (group membership).
+  (add_concept_group / remove_concept_group, one entry per activity).
+
+Surrogates are global too (#467), so a surrogate joining or leaving a
+group is recorded in biomedical_concept_surrogate_audit with no
+soa_id.
 
 The delete form also warns which studies a delete will change.
 """
@@ -125,17 +128,16 @@ def _new_group(name: str) -> tuple:
     return group_id, uid
 
 
-def _new_surrogate(soa_id: int, group_uid=None) -> tuple:
+def _new_surrogate(group_uid=None) -> tuple:
     surrogate_uid = f"BCS_{uuid.uuid4().hex[:8]}"
     _exec(
-        "INSERT INTO biomedical_concept_surrogate (soa_id, surrogate_uid,"
-        " name, concept_group_uid) VALUES (?,?,?,?)",
-        (soa_id, surrogate_uid, "Surrogate", group_uid),
+        "INSERT INTO biomedical_concept_surrogate (surrogate_uid,"
+        " name, concept_group_uid) VALUES (?,?,?)",
+        (surrogate_uid, "Surrogate", group_uid),
     )
     ((surrogate_id,),) = _query(
-        "SELECT id FROM biomedical_concept_surrogate WHERE soa_id=?"
-        " AND surrogate_uid=?",
-        (soa_id, surrogate_uid),
+        "SELECT id FROM biomedical_concept_surrogate WHERE surrogate_uid=?",
+        (surrogate_uid,),
     )
     return surrogate_id, surrogate_uid
 
@@ -170,12 +172,13 @@ def _activity_audit(soa_id: int, activity_id: int) -> list:
     ]
 
 
-def _surrogate_audit(soa_id: int, surrogate_id: int) -> list:
+def _surrogate_audit(surrogate_id: int) -> list:
+    """A surrogate's own audit; global, so recorded with no soa_id."""
     rows = _query(
         "SELECT action, before_json, after_json FROM"
-        " biomedical_concept_surrogate_audit WHERE soa_id=? AND surrogate_id=?"
-        " ORDER BY id",
-        (soa_id, surrogate_id),
+        " biomedical_concept_surrogate_audit WHERE soa_id IS NULL"
+        " AND surrogate_id=? ORDER BY id",
+        (surrogate_id,),
     )
     return [(action, json.loads(b), json.loads(a)) for action, b, a in rows]
 
@@ -195,7 +198,7 @@ def test_delete_is_audited_in_every_study_it_changes(delete):
     name = _unique("Shared")
     group_id, uid = _new_group(name)
     soa_a, soa_b = _new_soa(), _new_soa()
-    surrogate_id, surrogate_uid = _new_surrogate(soa_a, uid)
+    surrogate_id, surrogate_uid = _new_surrogate(uid)
     a1, _ = _new_activity(soa_a, "A1")
     a2, _ = _new_activity(soa_a, "A2")
     b1, _ = _new_activity(soa_b, "B1")
@@ -215,12 +218,9 @@ def test_delete_is_audited_in_every_study_it_changes(delete):
     }
     assert _activity_audit(soa_a, a1)[-1] == ("remove_concept_group", removed, None)
     assert _activity_audit(soa_a, a2)[-1] == ("remove_concept_group", removed, None)
-    assert _activity_audit(soa_b, b1)[-1] == (
-        "remove_concept_group",
-        {**removed, "surrogate_uids": []},
-        None,
-    )
-    ((action, before, after),) = _surrogate_audit(soa_a, surrogate_id)
+    # The surrogate is global (#467), so it was on soa_b's activity too.
+    assert _activity_audit(soa_b, b1)[-1] == ("remove_concept_group", removed, None)
+    ((action, before, after),) = _surrogate_audit(surrogate_id)
     assert action == "update"
     assert before["concept_group_uid"] == uid
     assert after["concept_group_uid"] is None
@@ -304,8 +304,7 @@ def test_no_change_records_nothing():
 
 def test_surrogate_membership_is_audited_in_both_places():
     group_id, uid = _new_group(_unique("Members"))
-    soa_id = _new_soa()
-    surrogate_id, surrogate_uid = _new_surrogate(soa_id)
+    surrogate_id, surrogate_uid = _new_surrogate()
 
     client.post(
         f"/ui/concept-groups/{group_id}/surrogates/add",
@@ -318,7 +317,7 @@ def test_surrogate_membership_is_audited_in_both_places():
         follow_redirects=False,
     )
 
-    member = {"soa_id": soa_id, "surrogate_uid": surrogate_uid}
+    member = surrogate_uid
     audit = _group_audit(uid)
     assert [(a, b["surrogates"], c["surrogates"]) for a, b, c in audit[-2:]] == [
         ("add_surrogate", [], [member]),
@@ -326,15 +325,14 @@ def test_surrogate_membership_is_audited_in_both_places():
     ]
     assert [
         (a, b["concept_group_uid"], c["concept_group_uid"])
-        for a, b, c in _surrogate_audit(soa_id, surrogate_id)
+        for a, b, c in _surrogate_audit(surrogate_id)
     ] == [("update", None, uid), ("update", uid, None)]
 
 
 def test_removing_a_surrogate_only_works_through_its_own_group():
     group_id, uid = _new_group(_unique("Owner"))
     other_id, _ = _new_group(_unique("Other"))
-    soa_id = _new_soa()
-    surrogate_id, _ = _new_surrogate(soa_id, uid)
+    surrogate_id, _ = _new_surrogate(uid)
 
     client.post(
         f"/ui/concept-groups/{other_id}/surrogates/remove",
@@ -346,7 +344,7 @@ def test_removing_a_surrogate_only_works_through_its_own_group():
         "SELECT concept_group_uid FROM biomedical_concept_surrogate WHERE id=?",
         (surrogate_id,),
     ) == [(uid,)]
-    assert _surrogate_audit(soa_id, surrogate_id) == []
+    assert _surrogate_audit(surrogate_id) == []
 
 
 def _unassign_api(soa_id, activity_id, group_id, uid):
@@ -385,7 +383,7 @@ def test_assigning_and_removing_a_group_is_audited(assign, unassign):
     name = _unique("Assigned")
     group_id, uid = _new_group(name)
     soa_id = _new_soa()
-    _, surrogate_uid = _new_surrogate(soa_id, uid)
+    _, surrogate_uid = _new_surrogate(uid)
     activity_id, activity_uid = _new_activity(soa_id, "Act")
 
     assign(soa_id, activity_id, group_id, uid)
@@ -459,7 +457,7 @@ def test_delete_warning_names_the_studies_it_changes():
     group_id, uid = _new_group(_unique("Warned"))
     study_name = _unique("Warned study")
     soa_id = _new_soa(study_name)
-    _new_surrogate(soa_id, uid)
+    _new_surrogate(uid)
     for label in ("One", "Two"):
         activity_id, _ = _new_activity(soa_id, label)
         _assign(soa_id, activity_id, group_id)
@@ -540,7 +538,7 @@ def test_delete_warning_counts_dss_and_crf_assignments():
     group_id, uid = _new_group(name)
     study_name = _unique("Assigned study")
     soa_id = _new_soa(study_name)
-    _new_surrogate(soa_id, uid)
+    _new_surrogate(uid)
     one, _ = _new_activity(soa_id, "One")
     two, _ = _new_activity(soa_id, "Two")
     for activity_id in (one, two):

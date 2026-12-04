@@ -164,12 +164,12 @@ def ui_list_activities(request: Request, soa_id: int):
 
     concepts = _app_fetch_concepts()
 
-    # Fetch surrogates for this SOA
+    # Every surrogate on the workbench, for the activity pickers (#467)
     conn = _connect()
     cur = conn.cursor()
     cur.execute(
-        "SELECT id, surrogate_uid, name, label, description, reference FROM biomedical_concept_surrogate WHERE soa_id=? ORDER BY id",
-        (soa_id,),
+        "SELECT id, surrogate_uid, name, label, description, reference"
+        " FROM biomedical_concept_surrogate ORDER BY id"
     )
     surrogates = [
         {
@@ -188,7 +188,7 @@ def ui_list_activities(request: Request, soa_id: int):
         "SELECT a.id, bcs.id, bcs.surrogate_uid, bcs.name, bcs.label "
         "FROM activity_surrogate asr "
         "JOIN activity a ON a.activity_uid=asr.activity_uid AND a.soa_id=asr.soa_id "
-        "JOIN biomedical_concept_surrogate bcs ON bcs.surrogate_uid=asr.surrogate_uid AND bcs.soa_id=asr.soa_id "
+        "JOIN biomedical_concept_surrogate bcs ON bcs.surrogate_uid=asr.surrogate_uid "
         "WHERE asr.soa_id=?",
         (soa_id,),
     )

@@ -3,8 +3,8 @@
 concept_group and concept_group_concept have no soa_id: groups are
 shared across the workbench and custom ones are numbered across it
 (ConceptGroup_N). Study rows (activity_concept, activity_surrogate,
-biomedical_concept_surrogate, activity_grouping_extension) point at
-them by concept_group_uid. A bundle used to carry those pointers but
+activity_grouping_extension) and the global surrogates point at them
+by concept_group_uid. A bundle used to carry those pointers but
 not the groups, so on another workbench the grouping was lost or,
 worse, pointed at an unrelated group with the same number.
 """
@@ -57,10 +57,12 @@ def _study_using(group_uid: str) -> int:
         "/soa",
         json={"name": "Grouped", "study_id": f"TEST-{uuid.uuid4().hex[:12]}"},
     ).json()["id"]
+    # A study row pointing at the group: a surrogate the group put on
+    # an activity.
     _exec(
-        "INSERT INTO biomedical_concept_surrogate"
-        " (soa_id, surrogate_uid, name, concept_group_uid)"
-        " VALUES (?, 'BiomedicalConceptSurrogate_1', 'Vitals', ?)",
+        "INSERT INTO activity_surrogate"
+        " (soa_id, activity_uid, surrogate_uid, concept_group_uid)"
+        " VALUES (?, 'Activity_1', 'BiomedicalConceptSurrogate_1', ?)",
         (soa_id, group_uid),
     )
     return soa_id
@@ -68,7 +70,7 @@ def _study_using(group_uid: str) -> int:
 
 def _imported_group_uid(new_soa_id: int) -> str:
     ((uid,),) = _query(
-        "SELECT concept_group_uid FROM biomedical_concept_surrogate WHERE soa_id=?",
+        "SELECT concept_group_uid FROM activity_surrogate WHERE soa_id=?",
         (new_soa_id,),
     )
     return uid
@@ -132,7 +134,7 @@ def test_import_on_another_workbench_recreates_the_group():
     # that refers to it.
     _exec("DELETE FROM concept_group_concept WHERE concept_group_uid=?", (uid,))
     _exec("DELETE FROM concept_group WHERE concept_group_uid=?", (uid,))
-    _exec("DELETE FROM biomedical_concept_surrogate WHERE concept_group_uid=?", (uid,))
+    _exec("DELETE FROM activity_surrogate WHERE concept_group_uid=?", (uid,))
 
     new_soa = soa_bundle._import_soa_bundle(bundle)["soa_id"]
 
@@ -220,8 +222,7 @@ def test_import_does_not_revive_a_deleted_groups_uid():
     _exec("DELETE FROM concept_group_concept WHERE concept_group_uid=?", (uid,))
     _exec("DELETE FROM concept_group WHERE concept_group_uid=?", (uid,))
     _exec(
-        "DELETE FROM biomedical_concept_surrogate WHERE concept_group_uid=?"
-        " AND soa_id<>?",
+        "DELETE FROM activity_surrogate WHERE concept_group_uid=? AND soa_id<>?",
         (uid, local_soa),
     )
 
@@ -247,7 +248,7 @@ def test_fresh_uid_for_an_imported_group_skips_referenced_uids():
     _exec("DELETE FROM concept_group_concept WHERE concept_group_uid=?", (uid,))
     _exec("DELETE FROM concept_group WHERE concept_group_uid=?", (uid,))
     # Here, a study still refers to a deleted group with that number.
-    _exec("DELETE FROM biomedical_concept_surrogate WHERE concept_group_uid=?", (uid,))
+    _exec("DELETE FROM activity_surrogate WHERE concept_group_uid=?", (uid,))
     _study_using(uid)
 
     new_soa = soa_bundle._import_soa_bundle(bundle)["soa_id"]
@@ -272,7 +273,7 @@ def test_withdrawn_cdisc_group_stays_withdrawn_on_another_workbench():
     assert exported["withdrawn_at"] == "2026-12-01T00:00:00+00:00"
     _exec("DELETE FROM concept_group_concept WHERE concept_group_uid=?", (uid,))
     _exec("DELETE FROM concept_group WHERE concept_group_uid=?", (uid,))
-    _exec("DELETE FROM biomedical_concept_surrogate WHERE concept_group_uid=?", (uid,))
+    _exec("DELETE FROM activity_surrogate WHERE concept_group_uid=?", (uid,))
 
     new_soa = soa_bundle._import_soa_bundle(bundle)["soa_id"]
 

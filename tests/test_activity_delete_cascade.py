@@ -133,10 +133,11 @@ def _populate(soa_id: int, activity_id: int, activity_uid: str) -> None:
         " crf_title, crf_href) VALUES (?,?,?,?,?)",
         (soa_id, activity_id, "C444", "CRF", "/crf"),
     )
+    # Surrogates are global (#467): studies share the definition.
     _exec(
-        "INSERT INTO biomedical_concept_surrogate (soa_id, surrogate_uid, name)"
-        " VALUES (?,?,?)",
-        (soa_id, f"BCS_{activity_uid}", "Surrogate"),
+        "INSERT OR IGNORE INTO biomedical_concept_surrogate (surrogate_uid, name)"
+        " VALUES (?,?)",
+        (f"BCS_{activity_uid}", "Surrogate"),
     )
     _exec(
         "INSERT INTO activity_surrogate (soa_id, activity_uid, surrogate_uid)"

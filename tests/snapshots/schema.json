@@ -1406,13 +1406,6 @@
    },
    {
     "default": null,
-    "name": "soa_id",
-    "notnull": 1,
-    "pk": 0,
-    "type": "INT"
-   },
-   {
-    "default": null,
     "name": "surrogate_uid",
     "notnull": 1,
     "pk": 0,
@@ -1455,16 +1448,9 @@
    }
   ],
   "indexes": {
-   "idx_biomedical_concept_surrogate_soa": {
-    "columns": [
-     "soa_id"
-    ],
-    "unique": 0
-   },
    "sqlite_autoindex_biomedical_concept_surrogate_1": {
     "columns": [
-     "surrogate_uid",
-     "soa_id"
+     "surrogate_uid"
     ],
     "unique": 1
    }
@@ -1482,7 +1468,7 @@
    {
     "default": null,
     "name": "soa_id",
-    "notnull": 1,
+    "notnull": 0,
     "pk": 0,
     "type": "INTEGER"
    },
