@@ -36,7 +36,7 @@
               hx-swap="outerHTML"
               class="am-inline-form">
           <button type="submit" class="am-btn am-btn-danger am-btn-xs"
-                  onclick="return confirm('Delete {{ si.intervention_uid }}?');">&times;</button>
+                  data-confirm="Delete {{ si.intervention_uid }}?" onclick="return confirm(this.dataset.confirm);">&times;</button>
         </form>
       </td>
     </tr>

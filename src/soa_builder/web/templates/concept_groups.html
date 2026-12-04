@@ -30,6 +30,11 @@
   Biomedical Concepts added to a Custom Group via an activity assignment can be individually
   removed from that activity without affecting the group definition.
 </p>
+<div class="am-mb-12">
+  <a href="/ui/concept-groups/export/csv" class="am-btn am-btn-slate">
+    Export CSV
+  </a>
+</div>
 
 <hr class="fz-section-divider" />
 
@@ -84,7 +89,7 @@
     <span class="am-ml-auto am-flex-row" style="gap:6px;">
       <button onclick="toggleEdit('edit-{{ g.id }}')" class="am-btn am-btn-slate am-btn-xs">Edit</button>
       <form action="/ui/concept-groups/{{ g.id }}/delete" method="post" class="am-inline-form"
-            onsubmit="return confirm('Delete group \'{{ g.name }}\'? This will also remove it from all activities.');">
+            data-confirm="{{ g.delete_warning }}" onsubmit="return confirm(this.dataset.confirm);">
         <button type="submit" class="am-btn am-btn-danger am-btn-xs">Delete</button>
       </form>
     </span>
@@ -185,7 +190,7 @@
       <div class="am-lib-stack-list" style="gap:3px;">
         {% for s in g.surrogates %}
         <span class="am-lib-surrogate-chip">
-          <span title="SOA: {{ s.soa_name }} | {{ s.surrogate_uid }}">[{{ s.soa_name }}] {{ s.label or s.name }}</span>
+          <span title="{{ s.surrogate_uid }}{% if s.used_in_soas %} | Used in: {{ s.used_in_soas | join(', ') }}{% endif %}">{{ s.label or s.name }}</span>
           <form action="/ui/concept-groups/{{ g.id }}/surrogates/remove" method="post" class="am-inline-form">
             <input type="hidden" name="surrogate_id" value="{{ s.id }}" />
             <button type="submit" class="am-lib-remove-btn" title="Remove">×</button>
@@ -208,7 +213,7 @@
             <select name="surrogate_id" class="am-select-compact am-maxw-340">
               <option value="" disabled selected>Select surrogate...</option>
               {% for s in _available_for_group %}
-              <option value="{{ s.id }}">[{{ s.soa_name }}] {{ s.label or s.name }}</option>
+              <option value="{{ s.id }}">{{ s.label or s.name }} ({{ s.surrogate_uid }})</option>
               {% endfor %}
             </select>
           </div>

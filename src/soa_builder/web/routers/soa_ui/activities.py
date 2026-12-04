@@ -7,18 +7,13 @@ from ._shared import (
     HTTPException,
     List,
     Request,
-    _cleanup_orphaned_concept_rows,
     _connect,
-    _enrich_biomedical_concept_bg,
-    _enrich_code_bg,
     _get_activity_concepts,
     _get_activity_surrogates,
     _get_concept_groups_for_cell,
-    _get_next_concept_uid,
     _record_activity_audit,
     _record_reorder_audit,
     _table_has_columns,
-    _upsert_biomedical_concept,
     activities_router,
     concepts_service,
     delete_activity,
@@ -49,82 +44,23 @@ def ui_add_activity_concept(
         raise HTTPException(400, "Empty concept_code")
     concepts = concepts_service.fetch_biomedical_concepts()
     lookup = {c["code"]: c["title"] for c in concepts}
-    title = lookup.get(code, code)
     conn = _connect()
-    cur = conn.cursor()
-    cur.execute("SELECT 1 FROM activity WHERE id=? AND soa_id=?", (activity_id, soa_id))
-    if not cur.fetchone():
-        conn.close()
-        raise HTTPException(404, "Activity not found")
-    # Check existence; include soa_id if column exists
-    ac_has_soa = _table_has_columns(cur, "activity_concept", ("soa_id",))
-    ac_has_actuid = _table_has_columns(cur, "activity_concept", ("activity_uid",))
-    ac_has_conceptuid = _table_has_columns(cur, "activity_concept", ("concept_uid",))
-    if ac_has_soa:
+    try:
+        cur = conn.cursor()
         cur.execute(
-            "SELECT 1 FROM activity_concept WHERE activity_id=? AND concept_code=? AND soa_id=?",
-            (activity_id, code, soa_id),
+            "SELECT 1 FROM activity WHERE id=? AND soa_id=?", (activity_id, soa_id)
         )
-    else:
-        cur.execute(
-            "SELECT 1 FROM activity_concept WHERE activity_id=? AND concept_code=?",
-            (activity_id, code),
+        if not cur.fetchone():
+            raise HTTPException(404, "Activity not found")
+        added = concepts_service.add_activity_concepts(
+            cur, soa_id, activity_id, [code], "manual", titles=lookup
         )
-    if not cur.fetchone():
-        # Fetch activity_uid once
-        cur.execute("SELECT activity_uid FROM activity WHERE id=?", (activity_id,))
-        rr = cur.fetchone()
-        activity_uid = rr[0] if rr else None
-        concept_uid = _get_next_concept_uid(cur, soa_id) if ac_has_conceptuid else None
-        if ac_has_soa and ac_has_actuid:
-            if ac_has_conceptuid:
-                cur.execute(
-                    "INSERT INTO activity_concept (soa_id, activity_id, activity_uid, concept_uid, concept_code, concept_title) VALUES (?,?,?,?,?,?)",
-                    (soa_id, activity_id, activity_uid, concept_uid, code, title),
-                )
-            else:
-                cur.execute(
-                    "INSERT INTO activity_concept (soa_id, activity_id, activity_uid, concept_code, concept_title) VALUES (?,?,?,?,?)",
-                    (soa_id, activity_id, activity_uid, code, title),
-                )
-        elif ac_has_actuid:
-            if ac_has_conceptuid:
-                cur.execute(
-                    "INSERT INTO activity_concept (activity_id, activity_uid, concept_uid, concept_code, concept_title) VALUES (?,?,?,?,?)",
-                    (activity_id, activity_uid, concept_uid, code, title),
-                )
-            else:
-                cur.execute(
-                    "INSERT INTO activity_concept (activity_id, activity_uid, concept_code, concept_title) VALUES (?,?,?,?)",
-                    (activity_id, activity_uid, code, title),
-                )
-        elif ac_has_soa:
-            if ac_has_conceptuid:
-                cur.execute(
-                    "INSERT INTO activity_concept (soa_id, activity_id, concept_uid, concept_code, concept_title) VALUES (?,?,?,?,?)",
-                    (soa_id, activity_id, concept_uid, code, title),
-                )
-            else:
-                cur.execute(
-                    "INSERT INTO activity_concept (soa_id, activity_id, concept_code, concept_title) VALUES (?,?,?,?)",
-                    (soa_id, activity_id, code, title),
-                )
-        else:
-            if ac_has_conceptuid:
-                cur.execute(
-                    "INSERT INTO activity_concept (activity_id, concept_uid, concept_code, concept_title) VALUES (?,?,?,?)",
-                    (activity_id, concept_uid, code, title),
-                )
-            else:
-                cur.execute(
-                    "INSERT INTO activity_concept (activity_id, concept_code, concept_title) VALUES (?,?,?)",
-                    (activity_id, code, title),
-                )
-        _upsert_biomedical_concept(cur, soa_id, concept_uid, title, code)
         conn.commit()
-        background_tasks.add_task(_enrich_biomedical_concept_bg, code, soa_id)
-        background_tasks.add_task(_enrich_code_bg, code, soa_id)
-    conn.close()
+    finally:
+        conn.close()
+    concepts_service.queue_concept_enrichment(
+        background_tasks, soa_id, added, populate_properties=False
+    )
     selected = _get_activity_concepts(activity_id)
     surrogates, selected_surrogate_list, selected_surrogate_uids = (
         _get_activity_surrogates(soa_id, activity_id)
@@ -176,44 +112,13 @@ def ui_remove_activity_concept(
     if not code:
         raise HTTPException(400, "Empty concept_code")
     conn = _connect()
-    cur = conn.cursor()
-    # Delete mapping; include soa_id if column exists
-    cur.execute("PRAGMA table_info(activity_concept)")
-    ac_cols = {r[1] for r in cur.fetchall()}
-    # Capture the concept_uid (if column exists) before deleting
-    if "concept_uid" in ac_cols and "soa_id" in ac_cols:
-        cur.execute(
-            "SELECT concept_code, concept_uid FROM activity_concept"
-            " WHERE activity_id=? AND concept_code=? AND soa_id=?",
-            (activity_id, code, soa_id),
+    try:
+        concepts_service.remove_activity_concepts(
+            conn.cursor(), soa_id, activity_id, "manual", "concept_code=?", (code,)
         )
-    elif "soa_id" in ac_cols:
-        cur.execute(
-            "SELECT concept_code, NULL FROM activity_concept"
-            " WHERE activity_id=? AND concept_code=? AND soa_id=?",
-            (activity_id, code, soa_id),
-        )
-    else:
-        cur.execute(
-            "SELECT concept_code, NULL FROM activity_concept"
-            " WHERE activity_id=? AND concept_code=?",
-            (activity_id, code),
-        )
-    old_pairs = cur.fetchall()
-    if "soa_id" in ac_cols:
-        cur.execute(
-            "DELETE FROM activity_concept WHERE activity_id=? AND concept_code=? AND soa_id=?",
-            (activity_id, code, soa_id),
-        )
-    else:
-        cur.execute(
-            "DELETE FROM activity_concept WHERE activity_id=? AND concept_code=?",
-            (activity_id, code),
-        )
-    if "soa_id" in ac_cols:
-        _cleanup_orphaned_concept_rows(cur, soa_id, old_pairs)
-    conn.commit()
-    conn.close()
+        conn.commit()
+    finally:
+        conn.close()
     concepts = concepts_service.fetch_biomedical_concepts()
     selected = _get_activity_concepts(activity_id)
     surrogates, selected_surrogate_list, selected_surrogate_uids = (

@@ -134,7 +134,7 @@ def export_xlsx(soa_id: int, left: Optional[int] = None, right: Optional[int] = 
         "SELECT a.id, bcs.surrogate_uid, bcs.name, bcs.label "
         "FROM activity_surrogate asr "
         "JOIN activity a ON a.activity_uid=asr.activity_uid AND a.soa_id=asr.soa_id "
-        "JOIN biomedical_concept_surrogate bcs ON bcs.surrogate_uid=asr.surrogate_uid AND bcs.soa_id=asr.soa_id "
+        "JOIN biomedical_concept_surrogate bcs ON bcs.surrogate_uid=asr.surrogate_uid "
         "WHERE asr.soa_id=?",
         (soa_id,),
     )
@@ -697,7 +697,7 @@ def export_html(soa_id: int, timeline: Optional[str] = None):
         "JOIN activity a "
         "  ON a.activity_uid=asr.activity_uid AND a.soa_id=asr.soa_id "
         "JOIN biomedical_concept_surrogate bcs "
-        "  ON bcs.surrogate_uid=asr.surrogate_uid AND bcs.soa_id=asr.soa_id "
+        "  ON bcs.surrogate_uid=asr.surrogate_uid "
         "WHERE asr.soa_id=?",
         (soa_id,),
     )

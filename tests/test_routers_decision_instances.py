@@ -315,5 +315,22 @@ def test_usdm_decision_instance_condition_assignments():
     ca = di["conditionAssignments"][0]
     assert ca["condition"] == "not reached cycle 12"
     assert ca["conditionTargetId"] == "ScheduledActivityInstance_1"
-    assert ca["instanceType"] == "Condition"
+    # USDM v4 class; "Condition" fails DDF00081.
+    assert ca["instanceType"] == "ConditionAssignment"
     assert ca["id"] == "Condition_1"
+
+
+def test_ui_page_preselects_default_condition():
+    """The row's default-condition select must list the study's
+    instances, or saving the row posts a blank and clears it."""
+    soa_id = client.post("/soa", json={"name": "DI default condition"}).json()["id"]
+    inst = client.post(f"/soa/{soa_id}/instances", json={"name": "Day 1"}).json()
+    di = client.post(
+        f"/soa/{soa_id}/decision_instances",
+        json={"name": "Branch", "default_condition_uid": inst["instance_uid"]},
+    ).json()
+    assert di["default_condition_uid"] == inst["instance_uid"]
+
+    page = client.get(f"/ui/soa/{soa_id}/decision_instances")
+
+    assert f'<option value="{inst["instance_uid"]}" selected>' in page.text

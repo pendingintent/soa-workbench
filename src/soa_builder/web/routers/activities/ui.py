@@ -164,12 +164,12 @@ def ui_list_activities(request: Request, soa_id: int):
 
     concepts = _app_fetch_concepts()
 
-    # Fetch surrogates for this SOA
+    # Every surrogate on the workbench, for the activity pickers (#467)
     conn = _connect()
     cur = conn.cursor()
     cur.execute(
-        "SELECT id, surrogate_uid, name, label, description, reference FROM biomedical_concept_surrogate WHERE soa_id=? ORDER BY id",
-        (soa_id,),
+        "SELECT id, surrogate_uid, name, label, description, reference"
+        " FROM biomedical_concept_surrogate ORDER BY id"
     )
     surrogates = [
         {
@@ -188,7 +188,7 @@ def ui_list_activities(request: Request, soa_id: int):
         "SELECT a.id, bcs.id, bcs.surrogate_uid, bcs.name, bcs.label "
         "FROM activity_surrogate asr "
         "JOIN activity a ON a.activity_uid=asr.activity_uid AND a.soa_id=asr.soa_id "
-        "JOIN biomedical_concept_surrogate bcs ON bcs.surrogate_uid=asr.surrogate_uid AND bcs.soa_id=asr.soa_id "
+        "JOIN biomedical_concept_surrogate bcs ON bcs.surrogate_uid=asr.surrogate_uid "
         "WHERE asr.soa_id=?",
         (soa_id,),
     )
@@ -266,48 +266,18 @@ def ui_create_activity(
 def ui_delete_activity_page(request: Request, soa_id: int, activity_id: int):
     if not soa_exists(soa_id):
         raise HTTPException(404, "SOA not found")
-    conn = _connect()
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT id,name,order_index FROM activity WHERE id=? AND soa_id=?",
-        (activity_id, soa_id),
-    )
-    row = cur.fetchone()
-    if not row:
-        conn.close()
-        raise HTTPException(404, "Activity not found")
-    before = {"id": row[0], "name": row[1], "order_index": row[2]}
-    # Capture concept pairs before deleting for cascade cleanup
-    ac_has_conceptuid = _table_has_columns(cur, "activity_concept", ("concept_uid",))
-    if ac_has_conceptuid:
-        cur.execute(
-            "SELECT concept_code, concept_uid FROM activity_concept"
-            " WHERE activity_id=? AND soa_id=?",
-            (activity_id, soa_id),
-        )
-    else:
-        cur.execute(
-            "SELECT concept_code, NULL FROM activity_concept"
-            " WHERE activity_id=? AND soa_id=?",
-            (activity_id, soa_id),
-        )
-    old_pairs = cur.fetchall()
-    cur.execute(
-        "DELETE FROM matrix_cells WHERE soa_id=? AND activity_id=?",
-        (soa_id, activity_id),
-    )
-    cur.execute(
-        "DELETE FROM activity_concept WHERE activity_id=? AND soa_id=?",
-        (activity_id, soa_id),
-    )
-    from ...services.concepts import _cleanup_orphaned_concept_rows
+    from ...services.activities import delete_activity_cascade
 
-    _cleanup_orphaned_concept_rows(cur, soa_id, old_pairs)
-    cur.execute("DELETE FROM activity WHERE id=?", (activity_id,))
-    conn.commit()
-    conn.close()
+    conn = _connect()
+    try:
+        # Removes every row that refers to the activity and audits
+        # the delete, in one transaction (issue #444).
+        if delete_activity_cascade(conn.cursor(), soa_id, activity_id) is None:
+            raise HTTPException(404, "Activity not found")
+        conn.commit()
+    finally:
+        conn.close()
     _reindex_activities(soa_id)
-    _record_activity_audit(soa_id, "delete", activity_id, before=before, after=None)
     return RedirectResponse(url=f"/ui/soa/{int(soa_id)}/activities", status_code=303)
 
 

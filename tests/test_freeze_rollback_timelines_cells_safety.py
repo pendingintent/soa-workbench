@@ -284,3 +284,43 @@ def test_audit_and_preview_report_new_counts():
     assert row["safety_freeze_id"] == 99
     html = client.get(f"/ui/soa/{soa_id}/rollback_audit").text
     assert "Timelines" in html and "Safety" in html
+
+
+def test_rollback_to_freeze_without_durations_keeps_live_durations():
+    """A freeze taken before planned durations existed has no duration
+    keys. Rolling back to it must keep each timeline's live duration,
+    as rollback already does for study design fields."""
+    from soa_builder.web.routers._freeze_helpers import _create_freeze
+
+    soa_id = _new_soa()
+    _exec(
+        "INSERT INTO schedule_timelines (soa_id, schedule_timeline_uid,"
+        " name, main_timeline, order_index) VALUES (?,?,?,?,?)",
+        (soa_id, "ScheduleTimeline_1", "Main", 1, 1),
+    )
+    freeze_id, _ = _create_freeze(soa_id, "old")
+    ((snapshot,),) = _rows(
+        "SELECT snapshot_json FROM soa_freeze WHERE id=?", (freeze_id,)
+    )
+    snap = json.loads(snapshot)
+    for tl in snap["schedule_timelines"]:
+        for key in [k for k in tl if k.startswith("planned_duration_")]:
+            del tl[key]
+    _exec(
+        "UPDATE soa_freeze SET snapshot_json=? WHERE id=?",
+        (json.dumps(snap), freeze_id),
+    )
+    _exec(
+        "UPDATE schedule_timelines SET planned_duration_text='12 weeks',"
+        " planned_duration_value=12, planned_duration_unit_code='C29844'"
+        " WHERE soa_id=?",
+        (soa_id,),
+    )
+
+    _rollback_freeze(soa_id, freeze_id)
+
+    assert _rows(
+        "SELECT planned_duration_text, planned_duration_value,"
+        " planned_duration_unit_code FROM schedule_timelines WHERE soa_id=?",
+        (soa_id,),
+    ) == [("12 weeks", 12.0, "C29844")]
