@@ -360,7 +360,7 @@ def _record_biomedical_concept_audit(
 
 
 def _record_bc_surrogate_audit(
-    soa_id: int,
+    soa_id: Optional[int],
     action: str,
     surrogate_id: Optional[int],
     before: Optional[Dict[str, Any]] = None,

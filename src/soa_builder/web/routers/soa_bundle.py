@@ -26,7 +26,11 @@ from ..services.sponsor_role import (
     add_sponsor_role_from_org_type,
     record_sponsor_role_audit,
 )
-from ..utils import dedupe_extension_attribute_uids
+from ..utils import (
+    dedupe_extension_attribute_uids,
+    get_next_bc_surrogate_uid,
+    reserve_bc_surrogate_uid,
+)
 from .concept_groups import _next_group_uid
 
 router = APIRouter()
@@ -57,7 +61,6 @@ _EXPORT_TABLES = [
     "biomedical_concept",
     "biomedical_concept_property",
     "bcp_response_code",
-    "biomedical_concept_surrogate",
     "activity_concept",
     "activity_concept_dss",
     "activity_concept_crf",
@@ -211,7 +214,7 @@ def _export_concept_groups(cur, bundle: Dict[str, Any]) -> List[Dict[str, Any]]:
     uids = sorted(
         {
             row[_CONCEPT_GROUP_UID_COL]
-            for table in _EXPORT_TABLES
+            for table in (*_EXPORT_TABLES, _SURROGATES_KEY)
             for row in bundle.get(table) or []
             if row.get(_CONCEPT_GROUP_UID_COL)
         }
@@ -381,18 +384,151 @@ def _import_concept_groups(cur, groups: List[Dict[str, Any]]) -> Dict[str, str]:
     return uid_map
 
 
-def _with_group_uids(
-    rows: List[Dict[str, Any]], uid_map: Dict[str, str]
+def _with_uids(
+    rows: List[Dict[str, Any]], column: str, uid_map: Dict[str, str]
 ) -> List[Dict[str, Any]]:
-    """rows with concept_group_uid rewritten through uid_map."""
+    """rows with column's uid rewritten through uid_map."""
     if not uid_map:
         return rows
     return [
-        {**row, _CONCEPT_GROUP_UID_COL: uid_map.get(row[_CONCEPT_GROUP_UID_COL])}
-        if row.get(_CONCEPT_GROUP_UID_COL) in uid_map
-        else row
+        {**row, column: uid_map[row[column]]} if row.get(column) in uid_map else row
         for row in rows
     ]
+
+
+# BC surrogates have no soa_id: they are shared by every study on a
+# workbench and numbered across it (#467). A bundle carries the
+# surrogates its activity_surrogate rows point at under this key, and
+# import matches or recreates them (_import_bc_surrogates).
+_SURROGATES_KEY = "bc_surrogates"
+_SURROGATE_UID_COL = "surrogate_uid"
+_SURROGATE_COLUMNS = (
+    "surrogate_uid",
+    "name",
+    "label",
+    "description",
+    "reference",
+    "concept_group_uid",
+)
+# What makes two surrogates the same surrogate.
+_SURROGATE_SIGNATURE = ("name", "label", "description", "reference")
+
+
+def _export_bc_surrogates(cur, soa_id: int) -> List[Dict[str, Any]]:
+    """The surrogates the study assigns to its activities."""
+    cols = ", ".join(f"bcs.{c}" for c in _SURROGATE_COLUMNS)
+    cur.execute(
+        f"SELECT {cols} FROM biomedical_concept_surrogate bcs"
+        " WHERE EXISTS (SELECT 1 FROM activity_surrogate asr"
+        " WHERE asr.soa_id=? AND asr.surrogate_uid=bcs.surrogate_uid)"
+        " ORDER BY bcs.id",
+        (soa_id,),
+    )
+    return [dict(zip(_SURROGATE_COLUMNS, row)) for row in cur.fetchall()]
+
+
+def _bundle_surrogates(bundle: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The bundle's surrogates; a bundle from before #467 carries them
+    as study rows under "biomedical_concept_surrogate"."""
+    if _SURROGATES_KEY in bundle:
+        return bundle.get(_SURROGATES_KEY) or []
+    return [
+        {c: row.get(c) for c in _SURROGATE_COLUMNS}
+        for row in bundle.get("biomedical_concept_surrogate") or []
+    ]
+
+
+def _surrogate_signature(cur, uid: str) -> Optional[Tuple[Any, ...]]:
+    """(name, label, description, reference) of a stored surrogate."""
+    cur.execute(
+        f"SELECT {','.join(_SURROGATE_SIGNATURE)} FROM biomedical_concept_surrogate"
+        " WHERE surrogate_uid=?",
+        (uid,),
+    )
+    row = cur.fetchone()
+    return tuple(row) if row else None
+
+
+def _matching_surrogate(cur, signature: Tuple[Any, ...]) -> Optional[str]:
+    """uid of a surrogate here with the same content."""
+    where = " AND ".join(f"{c} IS ?" for c in _SURROGATE_SIGNATURE)
+    cur.execute(
+        f"SELECT surrogate_uid FROM biomedical_concept_surrogate WHERE {where}"
+        " ORDER BY id LIMIT 1",
+        signature,
+    )
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def _surrogate_uid_is_referenced(cur, uid: str) -> bool:
+    cur.execute(
+        "SELECT 1 FROM activity_surrogate WHERE surrogate_uid=? LIMIT 1", (uid,)
+    )
+    return cur.fetchone() is not None
+
+
+def _insert_bc_surrogate(
+    cur, uid: str, surrogate: Dict[str, Any], group_uids: Dict[str, str]
+) -> None:
+    values = {c: surrogate.get(c) for c in _SURROGATE_COLUMNS}
+    values[_SURROGATE_UID_COL] = uid
+    group_uid = values[_CONCEPT_GROUP_UID_COL]
+    values[_CONCEPT_GROUP_UID_COL] = group_uids.get(group_uid, group_uid)
+    cur.execute(
+        f"INSERT INTO biomedical_concept_surrogate ({','.join(values)})"
+        f" VALUES ({','.join('?' * len(values))})",
+        list(values.values()),
+    )
+
+
+def _import_bc_surrogates(
+    cur, surrogates: List[Dict[str, Any]], group_uids: Dict[str, str]
+) -> Dict[str, str]:
+    """Match or create each bundled surrogate; return {bundle uid: uid here}.
+
+    Resolved in this order, as _import_concept_groups resolves groups:
+
+    1. the surrogate here with the same uid, if its name, label,
+       description and reference are the same;
+    2. any other surrogate here with the same content (e.g. one an
+       earlier import of this bundle created), so re-importing never
+       piles up copies;
+    3. a new surrogate under the bundle's uid, only if no surrogate
+       has it and no study row refers to it;
+    4. otherwise a new surrogate under a new BiomedicalConceptSurrogate_N.
+
+    A reused surrogate keeps its concept group here; a created one
+    takes the bundle's, through group_uids.
+    """
+    uid_map: Dict[str, str] = {}
+    for surrogate in surrogates:
+        uid = surrogate.get(_SURROGATE_UID_COL)
+        if not uid:
+            continue
+        wanted = tuple(surrogate.get(c) for c in _SURROGATE_SIGNATURE)
+        existing = _surrogate_signature(cur, uid)
+        if existing == wanted:
+            uid_map[uid] = uid
+            continue
+        match = _matching_surrogate(cur, wanted)
+        if match:
+            uid_map[uid] = match
+            continue
+        if existing is None and not _surrogate_uid_is_referenced(cur, uid):
+            _insert_bc_surrogate(cur, uid, surrogate, group_uids)
+            reserve_bc_surrogate_uid(cur, uid)
+            uid_map[uid] = uid
+            continue
+        new_uid = get_next_bc_surrogate_uid(cur)
+        _insert_bc_surrogate(cur, new_uid, surrogate, group_uids)
+        logger.info(
+            "Bundle import: surrogate uid %s is in use here; imported as %s",
+            uid,
+            new_uid,
+        )
+        uid_map[uid] = new_uid
+    return uid_map
 
 
 def _export_soa_bundle(soa_id: int) -> Dict[str, Any]:
@@ -414,6 +550,7 @@ def _export_soa_bundle(soa_id: int) -> Dict[str, Any]:
         }
         for table in _EXPORT_TABLES:
             bundle[table] = _export_table(cur, table, soa_id)
+        bundle[_SURROGATES_KEY] = _export_bc_surrogates(cur, soa_id)
         bundle["concept_groups"] = _export_concept_groups(cur, bundle)
         return bundle
     finally:
@@ -595,10 +732,15 @@ def _import_soa_bundle(
         # Bundles exported before concept groups were carried have no
         # "concept_groups"; their references are imported unchanged.
         group_uids = _import_concept_groups(cur, bundle.get("concept_groups") or [])
+        surrogate_uids = _import_bc_surrogates(
+            cur, _bundle_surrogates(bundle), group_uids
+        )
         id_maps: Dict[str, Dict[int, int]] = {}
         for table in _EXPORT_TABLES:
             rows = filtered.get(table, bundle.get(table) or [])
-            rows = _with_group_uids(rows, group_uids)
+            rows = _with_uids(rows, _CONCEPT_GROUP_UID_COL, group_uids)
+            if table == "activity_surrogate":
+                rows = _with_uids(rows, _SURROGATE_UID_COL, surrogate_uids)
             id_maps[table] = _import_table(cur, table, rows, new_soa_id, id_maps)
         # Bundles exported before the uid fix can hold duplicates.
         dedupe_extension_attribute_uids(cur, new_soa_id)

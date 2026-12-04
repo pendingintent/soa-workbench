@@ -2,7 +2,9 @@
 
 The curation team receives one row per (group, member): the group's
 Biomedical Concepts and its BC Surrogates. CDISC-synced groups are
-not exported, and a group with no members still gets a row.
+not exported, and a group with no members still gets a row. BC
+Surrogates are global (#467), so a surrogate row lists the studies
+that assign it (used_in_soas).
 """
 
 import csv
@@ -27,7 +29,7 @@ HEADER = [
     "member_code",
     "member_name",
     "member_label",
-    "soa_name",
+    "used_in_soas",
 ]
 TITLES = {"C453A": "Alpha Concept", "C453B": "beta concept"}
 
@@ -111,10 +113,20 @@ def _new_soa(name: str) -> int:
     return r.json()["id"]
 
 
-def _new_surrogate(soa_id: int, name: str, label: str) -> dict:
-    r = client.post(f"/soa/{soa_id}/bc-surrogates", json={"name": name, "label": label})
-    assert r.status_code in (200, 201), r.text
+def _new_surrogate(name: str, label: str) -> dict:
+    r = client.post("/bc-surrogates", json={"name": name, "label": label})
+    assert r.status_code == 200, r.text
     return r.json()
+
+
+def _assign(soa_id: int, surrogate_id: int) -> None:
+    r = client.post(f"/soa/{soa_id}/activities", json={"name": "Assessment"})
+    assert r.status_code == 200, r.text
+    activity_id = r.json()["activity_id"]
+    r = client.post(
+        f"/soa/{soa_id}/activities/{activity_id}/bc-surrogates/{surrogate_id}"
+    )
+    assert r.status_code == 200, r.text
 
 
 def _export_rows() -> list:
@@ -142,9 +154,10 @@ def test_export_is_a_csv_download_with_header():
 def test_one_row_per_concept_and_surrogate_member():
     group = _new_group(_unique("Vitals"), label="VS", description="Vital signs")
     _add_concepts(group["id"], ["C453B", "C453A"])
-    soa_name = _unique("Study")
-    soa_id = _new_soa(soa_name)
-    surrogate = _new_surrogate(soa_id, "PULSE_OX", "Pulse oximetry")
+    surrogate = _new_surrogate("PULSE_OX", "Pulse oximetry")
+    studies = [_unique("Zeta study"), _unique("Alpha study")]
+    for name in studies:
+        _assign(_new_soa(name), surrogate["id"])
     r = client.post(
         f"/ui/concept-groups/{group['id']}/surrogates/add",
         data={"surrogate_id": surrogate["id"]},
@@ -165,9 +178,9 @@ def test_one_row_per_concept_and_surrogate_member():
         assert row["group_name"] == group["name"]
         assert row["group_label"] == "VS"
         assert row["group_description"] == "Vital signs"
-    assert rows[0]["member_label"] == "" and rows[0]["soa_name"] == ""
+    assert rows[0]["member_label"] == "" and rows[0]["used_in_soas"] == ""
     assert rows[2]["member_label"] == "Pulse oximetry"
-    assert rows[2]["soa_name"] == soa_name
+    assert rows[2]["used_in_soas"] == "; ".join(sorted(studies, key=str.casefold))
 
 
 def test_group_without_members_gets_one_blank_member_row():
@@ -178,7 +191,7 @@ def test_group_without_members_gets_one_blank_member_row():
     assert len(rows) == 1
     for column in ("member_type", "member_code", "member_name", "member_label"):
         assert rows[0][column] == ""
-    assert rows[0]["soa_name"] == ""
+    assert rows[0]["used_in_soas"] == ""
 
 
 def test_cdisc_groups_are_not_exported():

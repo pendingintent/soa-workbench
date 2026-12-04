@@ -281,11 +281,19 @@ def _capture_decision_instances(cur, soa_id: int) -> list:
 
 
 def _capture_bc_surrogates(cur, soa_id: int) -> list:
+    """The surrogates the study assigns to its activities.
+
+    Surrogates are global (#467), so a freeze holds the ones this
+    study uses, as its USDM StudyVersion.bcSurrogates lists them.
+    """
     if not _table_has_columns(cur, "biomedical_concept_surrogate", ("surrogate_uid",)):
         return []
     cur.execute(
-        "SELECT surrogate_uid,name,label,description,reference"
-        " FROM biomedical_concept_surrogate WHERE soa_id=? ORDER BY id",
+        "SELECT bcs.surrogate_uid, bcs.name, bcs.label, bcs.description,"
+        " bcs.reference FROM biomedical_concept_surrogate bcs"
+        " WHERE EXISTS (SELECT 1 FROM activity_surrogate asr"
+        " WHERE asr.soa_id=? AND asr.surrogate_uid=bcs.surrogate_uid)"
+        " ORDER BY bcs.id",
         (soa_id,),
     )
     return [

@@ -230,7 +230,7 @@ def ui_edit(request: Request, soa_id: int):
         "SELECT a.id, bcs.id, bcs.surrogate_uid, bcs.name, bcs.label "
         "FROM activity_surrogate asr "
         "JOIN activity a ON a.activity_uid=asr.activity_uid AND a.soa_id=asr.soa_id "
-        "JOIN biomedical_concept_surrogate bcs ON bcs.surrogate_uid=asr.surrogate_uid AND bcs.soa_id=asr.soa_id "
+        "JOIN biomedical_concept_surrogate bcs ON bcs.surrogate_uid=asr.surrogate_uid "
         "WHERE asr.soa_id=?",
         (soa_id,),
     )

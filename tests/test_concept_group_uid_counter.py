@@ -138,10 +138,11 @@ def _reference(table: str, soa_id: int, group_uid: str) -> None:
             (soa_id, f"Activity_{tag}", f"BCS_{tag}", group_uid),
         )
     elif table == "biomedical_concept_surrogate":
+        # A global surrogate (#467): no soa_id.
         _exec(
-            "INSERT INTO biomedical_concept_surrogate (soa_id, surrogate_uid,"
-            " name, concept_group_uid) VALUES (?,?,?,?)",
-            (soa_id, f"BCS_{tag}", "Surrogate", group_uid),
+            "INSERT INTO biomedical_concept_surrogate (surrogate_uid,"
+            " name, concept_group_uid) VALUES (?,?,?)",
+            (f"BCS_{tag}", "Surrogate", group_uid),
         )
     else:
         _exec(
@@ -185,9 +186,9 @@ def test_delete_removes_every_study_reference(delete):
     )
     surrogate_uid = f"BCS_{uuid.uuid4().hex[:8]}"
     _exec(
-        "INSERT INTO biomedical_concept_surrogate (soa_id, surrogate_uid,"
-        " name, concept_group_uid) VALUES (?,?,?,?)",
-        (soa_id, surrogate_uid, "Kept surrogate", group_uid),
+        "INSERT INTO biomedical_concept_surrogate (surrogate_uid,"
+        " name, concept_group_uid) VALUES (?,?,?)",
+        (surrogate_uid, "Kept surrogate", group_uid),
     )
     r = client.post(f"/soa/{soa_id}/activities/{activity_id}/concept-groups/{group_id}")
     assert r.status_code == 200, r.text
@@ -201,11 +202,11 @@ def test_delete_removes_every_study_reference(delete):
     delete(group_id)
 
     assert _remaining_refs(group_uid) == dict.fromkeys(REF_TABLES, 0)
-    # The surrogate itself stays in the study, no longer in a group.
+    # The surrogate itself stays, no longer in a group.
     assert _query(
         "SELECT concept_group_uid FROM biomedical_concept_surrogate"
-        " WHERE soa_id=? AND surrogate_uid=?",
-        (soa_id, surrogate_uid),
+        " WHERE surrogate_uid=?",
+        (surrogate_uid,),
     ) == [(None,)]
 
 
@@ -213,9 +214,9 @@ def test_new_group_does_not_inherit_a_deleted_groups_surrogates():
     soa_id = _new_soa()
     group_id, group_uid = _create_api(_unique("Old"))
     _exec(
-        "INSERT INTO biomedical_concept_surrogate (soa_id, surrogate_uid,"
-        " name, concept_group_uid) VALUES (?,?,?,?)",
-        (soa_id, f"BCS_{uuid.uuid4().hex[:8]}", "Old member", group_uid),
+        "INSERT INTO biomedical_concept_surrogate (surrogate_uid,"
+        " name, concept_group_uid) VALUES (?,?,?)",
+        (f"BCS_{uuid.uuid4().hex[:8]}", "Old member", group_uid),
     )
     _delete_api(group_id)
 
