@@ -5,6 +5,8 @@ name: CI (Python)
 # pull_request has no branch filter: fix PRs into release feature
 # branches must run CI before they merge (#461). push stays on master;
 # merges into a feature branch are tested through its release PR.
+# No paths/paths-ignore either: the jobs are required checks (#463),
+# and a required check that never starts blocks the PR.
 on:
   push:
     branches: ["master"]
@@ -19,6 +21,10 @@ concurrency:
 
 jobs:
   test:
+    # Each job name ("Python 3.11", ...) is a required status check in
+    # the `ci-required-checks` ruleset (#463). Changing the name or the
+    # matrix means updating that ruleset in the same change, or PRs wait
+    # for a check that never runs. tests/test_ci_workflow.py enforces it.
     name: Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
     strategy:
