@@ -67,12 +67,15 @@ def _list_surrogates(cur) -> list:
 
 
 def _surrogate_usage(cur) -> dict:
-    """{surrogate_uid: [(soa_id, soa name, activity_id, activity_uid)]}.
+    """{surrogate_uid: [(soa_id, soa name, activity_id, activity_uid,
+    activity name)]}.
 
-    Assignments whose activity is gone (#444) have activity_id None.
+    Assignments whose activity is gone (#444) have activity_id and
+    activity name None.
     """
     cur.execute(
-        "SELECT asr.surrogate_uid, asr.soa_id, s.name, a.id, asr.activity_uid"
+        "SELECT asr.surrogate_uid, asr.soa_id, s.name, a.id, asr.activity_uid,"
+        " a.name"
         " FROM activity_surrogate asr"
         " JOIN soa s ON s.id=asr.soa_id"
         " LEFT JOIN activity a"
@@ -90,7 +93,7 @@ def _delete_warning(name: str, assignments: list) -> str:
     if not assignments:
         return f"Delete surrogate '{name}'? No study uses it."
     studies = {}
-    for soa_id, soa_name, _, _ in assignments:
+    for soa_id, soa_name, *_ in assignments:
         studies[soa_id] = soa_name or ""
     return (
         f"Delete surrogate '{name}'? It is used by"
@@ -445,10 +448,15 @@ def ui_list_bc_surrogates(request: Request):
         conn.close()
     for s in surrogates:
         assignments = usage.get(s["surrogate_uid"], [])
-        s["study_names"] = sorted(
-            {soa_name or "" for _, soa_name, _, _ in assignments}, key=str.casefold
+        # One "{soa_id}: {activity}" line per assignment (#470); an
+        # activity that is gone (#444) shows its uid.
+        s["uses"] = sorted(
+            (
+                (soa_id, activity_name or activity_uid)
+                for soa_id, _, _, activity_uid, activity_name in assignments
+            ),
+            key=lambda use: (use[0], use[1].casefold()),
         )
-        s["activity_count"] = len(assignments)
         s["group_name"] = group_names.get(s["concept_group_uid"])
         s["delete_warning"] = _delete_warning(s["name"], assignments)
     return templates.TemplateResponse(
