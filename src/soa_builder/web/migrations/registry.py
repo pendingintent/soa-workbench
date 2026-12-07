@@ -40,6 +40,9 @@ from .m0127_remove_orphaned_concept_assignments_again import (
 )
 from .m0128_concept_group_withdrawn import m0128_concept_group_withdrawn
 from .m0129_global_bc_surrogates import m0129_global_bc_surrogates
+from .m0130_scope_unscoped_study_identifiers import (
+    m0130_scope_unscoped_study_identifiers,
+)
 from .legacy_amendments import (
     _migrate_add_amendment_geographic_scope_audit_table,
     _migrate_add_amendment_geographic_scope_table,
@@ -420,6 +423,10 @@ MIGRATIONS = (
     ),
     ("m0128_concept_group_withdrawn", m0128_concept_group_withdrawn),
     ("m0129_global_bc_surrogates", m0129_global_bc_surrogates),
+    (
+        "m0130_scope_unscoped_study_identifiers",
+        m0130_scope_unscoped_study_identifiers,
+    ),
 )
 
 # name -> why it must keep running on every boot

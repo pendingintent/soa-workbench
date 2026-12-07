@@ -26,6 +26,10 @@ from ..services.sponsor_role import (
     add_sponsor_role_from_org_type,
     record_sponsor_role_audit,
 )
+from ..services.study_identifier_scope import (
+    record_scope_audit,
+    scope_unscoped_identifiers,
+)
 from ..utils import (
     dedupe_extension_attribute_uids,
     get_next_bc_surrogate_uid,
@@ -747,6 +751,9 @@ def _import_soa_bundle(
         # Bundles exported before v1.8.0 can type their sponsor
         # organization without a sponsor role (see migration m0121).
         sponsor_audit = add_sponsor_role_from_org_type(cur, new_soa_id)
+        # ...and can hold identifiers with no scope (see migration
+        # m0130). Runs after the sponsor role exists.
+        scope_audit = scope_unscoped_identifiers(cur, new_soa_id)
         conn.commit()
     except (sqlite3.Error, HTTPException):
         conn.rollback()
@@ -754,6 +761,7 @@ def _import_soa_bundle(
     finally:
         conn.close()
     record_sponsor_role_audit(sponsor_audit)
+    record_scope_audit(scope_audit)
     return {"soa_id": new_soa_id, "name": soa_name}
 
 
