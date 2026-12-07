@@ -2625,3 +2625,47 @@ def sponsor_org_uid(cur: Any, soa_id: int) -> str:
         (soa_id, org_ids[0]),
     )
     return org_ids[0] if cur.fetchone() else ""
+
+
+# ---------------------------------------------------------------------------
+# Spreadsheet safety (issue #476)
+# ---------------------------------------------------------------------------
+
+# A spreadsheet app runs a CSV cell starting with one of these as a
+# formula (CSV / formula injection, CWE-1236).
+FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def csv_safe(value: Any) -> Any:
+    """Return value with a leading ' if it is text a spreadsheet app
+    would run as a formula; any other value unchanged.
+
+    For report exports only. Dataset files read by other tools (SDTM
+    trial design CSVs, the normalization pipeline) must keep their
+    values as they are.
+    """
+    if isinstance(value, str) and value.startswith(FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
+def csv_safe_row(row: Any) -> Any:
+    """csv_safe over every value of a DictWriter dict or a writer row."""
+    if isinstance(row, dict):
+        return {key: csv_safe(value) for key, value in row.items()}
+    return [csv_safe(value) for value in row]
+
+
+def defuse_xlsx_formulas(workbook: Any) -> None:
+    """Store every formula cell of an openpyxl workbook as text.
+
+    openpyxl stores a string starting with "=" as a formula. Exports
+    never write formulas on purpose, so any formula came from data.
+    The cell keeps its exact text. Call before the workbook is saved,
+    e.g. on writer.book inside a pd.ExcelWriter block.
+    """
+    for worksheet in workbook.worksheets:
+        for row in worksheet.iter_rows():
+            for cell in row:
+                if cell.data_type == "f":
+                    cell.data_type = "s"

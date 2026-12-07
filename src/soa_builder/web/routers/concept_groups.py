@@ -29,6 +29,7 @@ from ..audit import (
 from ..db import _connect
 from ..utils import (
     CONCEPT_GROUP_UID_TABLES,
+    csv_safe_row,
     get_next_concept_group_uid,
     get_next_concept_uid as _get_next_concept_uid,
     reserve_concept_group_uid,
@@ -1025,7 +1026,8 @@ def ui_export_custom_concept_groups_csv():
     out = io.StringIO()
     writer = csv.DictWriter(out, fieldnames=_EXPORT_FIELDS)
     writer.writeheader()
-    writer.writerows(_custom_groups_csv_rows(groups))
+    # Names and descriptions are free text (#476).
+    writer.writerows(csv_safe_row(row) for row in _custom_groups_csv_rows(groups))
     return StreamingResponse(
         io.BytesIO(out.getvalue().encode("utf-8")),
         media_type="text/csv",
