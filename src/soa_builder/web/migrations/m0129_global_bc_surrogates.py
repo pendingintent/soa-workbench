@@ -15,7 +15,11 @@ rewritten. Each renumbering is logged.
 Then the table is rebuilt without soa_id, with UNIQUE(surrogate_uid)
 and the same row ids (the audit refers to them), and
 biomedical_concept_surrogate_audit is rebuilt with a nullable soa_id:
-a change to a definition belongs to no single study. Idempotent.
+a change to a definition belongs to no single study. Both rebuilt
+tables keep their AUTOINCREMENT sequence, so no deleted row's id is
+issued again (#475). Everything runs in one transaction, so a failure
+leaves the database as it was and the next boot retries cleanly.
+Idempotent.
 """
 
 import logging
@@ -72,6 +76,31 @@ def _renumber_collisions(cur) -> list:
     return renumbered
 
 
+def _sequence(cur, table: str) -> int:
+    """The table's AUTOINCREMENT sequence (0 when it has none)."""
+    cur.execute("SELECT seq FROM sqlite_sequence WHERE name=?", (table,))
+    row = cur.fetchone()
+    return row[0] if row else 0
+
+
+def _carry_sequence(cur, old_table: str, new_table: str, floor: int = 0) -> None:
+    """Give new_table old_table's AUTOINCREMENT sequence (at least
+    floor), so the rebuild never lets a deleted row's id be issued
+    again (#475).
+
+    Copying rows with explicit ids only moves the sequence up to the
+    highest copied id, which is below the old sequence when the newest
+    rows were deleted. Call after the copy and before the old table is
+    dropped. ALTER TABLE ... RENAME carries the sequence to the new name.
+    """
+    seq = max(_sequence(cur, old_table), _sequence(cur, new_table), floor)
+    cur.execute("DELETE FROM sqlite_sequence WHERE name=?", (new_table,))
+    if seq:
+        cur.execute(
+            "INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)", (new_table, seq)
+        )
+
+
 def _rebuild_definition_table(cur) -> None:
     cols = ",".join(_DEFINITION_COLUMNS)
     cur.execute(
@@ -88,6 +117,15 @@ def _rebuild_definition_table(cur) -> None:
     cur.execute(
         f"INSERT INTO biomedical_concept_surrogate_new ({cols})"
         f" SELECT {cols} FROM biomedical_concept_surrogate ORDER BY id"
+    )
+    # The audit names surrogates by row id, so no id it mentions may
+    # be issued again, even one the old sequence had fallen below.
+    cur.execute("SELECT MAX(surrogate_id) FROM biomedical_concept_surrogate_audit")
+    _carry_sequence(
+        cur,
+        "biomedical_concept_surrogate",
+        "biomedical_concept_surrogate_new",
+        cur.fetchone()[0] or 0,
     )
     cur.execute("DROP TABLE biomedical_concept_surrogate")
     cur.execute(
@@ -113,6 +151,11 @@ def _rebuild_audit_table(cur) -> None:
         f"INSERT INTO biomedical_concept_surrogate_audit_new ({cols})"
         f" SELECT {cols} FROM biomedical_concept_surrogate_audit ORDER BY id"
     )
+    _carry_sequence(
+        cur,
+        "biomedical_concept_surrogate_audit",
+        "biomedical_concept_surrogate_audit_new",
+    )
     cur.execute("DROP TABLE biomedical_concept_surrogate_audit")
     cur.execute(
         "ALTER TABLE biomedical_concept_surrogate_audit_new"
@@ -130,6 +173,17 @@ def m0129_global_bc_surrogates() -> None:
         cur = conn.cursor()
         definition = _columns(cur, "biomedical_concept_surrogate")
         audit = _columns(cur, "biomedical_concept_surrogate_audit")
+        if "soa_id" not in definition and not audit.get("soa_id"):
+            return
+        # One transaction for everything below, DDL included: in the
+        # sqlite3 module's legacy mode a CREATE TABLE with no
+        # transaction open commits on its own, so a later failure left
+        # *_new behind and every retry failed on it (#475). Closing
+        # without a commit rolls it all back.
+        cur.execute("BEGIN IMMEDIATE")
+        # Clear what a failed run of the old code may have left.
+        cur.execute("DROP TABLE IF EXISTS biomedical_concept_surrogate_new")
+        cur.execute("DROP TABLE IF EXISTS biomedical_concept_surrogate_audit_new")
         renumbered = []
         if "soa_id" in definition:
             renumbered = _renumber_collisions(cur)
