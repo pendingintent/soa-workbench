@@ -22,6 +22,10 @@ def build_usdm_study_identifiers(soa_id: int) -> List[Dict[str, Any]]:
       scopeId is never rewritten. If none is sponsor-scoped and
       soa.study_id is set, a sponsor identifier derived from it is
       appended (output only, not persisted).
+
+    Rows stored with no scope by pre-v1.8.0 versions are scoped to
+    the sponsor by migration m0130 and on bundle import (see
+    services.study_identifier_scope), not here.
     """
     conn = _connect()
     cur = conn.cursor()
