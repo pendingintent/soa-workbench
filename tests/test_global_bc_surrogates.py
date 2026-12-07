@@ -684,3 +684,153 @@ def test_migration_is_idempotent(old_db):
         _scratch(old_db, "SELECT * FROM biomedical_concept_surrogate ORDER BY id")
         == before
     )
+
+
+# --- m0129 keeps its counters and runs as one transaction (#475) -------
+
+
+def _scratch_write(path, *statements):
+    """Run (sql, args) statements on the scratch DB and commit."""
+    conn = sqlite3.connect(path)
+    try:
+        for sql, args in statements:
+            conn.execute(sql, args)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _sequence(path, table):
+    rows = _scratch(path, "SELECT seq FROM sqlite_sequence WHERE name=?", (table,))
+    return rows[0][0] if rows else None
+
+
+def _insert_surrogate_id(path) -> int:
+    """Insert a surrogate the way the app does and return its id."""
+    conn = sqlite3.connect(path)
+    try:
+        cur = conn.execute(
+            "INSERT INTO biomedical_concept_surrogate (surrogate_uid, name)"
+            f" VALUES ('{PREFIX}900', 'New')"
+        )
+        conn.commit()
+        return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def test_migration_never_reissues_a_deleted_surrogate_id(old_db):
+    # Ids 5 and 6 existed once and were deleted.
+    _scratch_write(
+        old_db,
+        (
+            "UPDATE sqlite_sequence SET seq=6"
+            " WHERE name='biomedical_concept_surrogate'",
+            (),
+        ),
+    )
+
+    m0129_global_bc_surrogates()
+
+    # Past the old sequence (6) and the audited surrogate_id (9).
+    assert _insert_surrogate_id(old_db) == 10
+
+
+def test_migration_keeps_the_audit_sequence(old_db):
+    _scratch_write(
+        old_db,
+        (
+            "UPDATE sqlite_sequence SET seq=20"
+            " WHERE name='biomedical_concept_surrogate_audit'",
+            (),
+        ),
+    )
+
+    m0129_global_bc_surrogates()
+
+    assert _sequence(old_db, "biomedical_concept_surrogate_audit") == 20
+
+
+def test_failed_migration_rolls_everything_back(old_db, monkeypatch):
+    from soa_builder.web.migrations import m0129_global_bc_surrogates as m0129
+
+    def _fail(cur):
+        raise sqlite3.OperationalError("simulated failure")
+
+    rebuild_audit_table = m0129._rebuild_audit_table
+    monkeypatch.setattr(m0129, "_rebuild_audit_table", _fail)
+    with pytest.raises(sqlite3.OperationalError):
+        m0129_global_bc_surrogates()
+
+    tables = {
+        r[0]
+        for r in _scratch(old_db, "SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    assert not {t for t in tables if t.endswith("_new")}
+    columns = {
+        r[1]
+        for r in _scratch(old_db, "PRAGMA table_info(biomedical_concept_surrogate)")
+    }
+    assert "soa_id" in columns
+    assert _scratch(
+        old_db, "SELECT surrogate_uid FROM biomedical_concept_surrogate WHERE id=2"
+    ) == [(f"{PREFIX}19",)]
+    assert _scratch(old_db, "SELECT * FROM global_uid_counter") == []
+
+    # Restore only the patch: undo() would also drop old_db's
+    # SOA_BUILDER_DB and point the rerun at the shared test DB.
+    monkeypatch.setattr(m0129, "_rebuild_audit_table", rebuild_audit_table)
+    m0129_global_bc_surrogates()
+
+    columns = {
+        r[1]
+        for r in _scratch(old_db, "PRAGMA table_info(biomedical_concept_surrogate)")
+    }
+    assert "soa_id" not in columns
+
+
+def test_migration_recovers_from_a_leftover_new_table(old_db):
+    # What a failed run of the old m0129 could leave behind.
+    _scratch_write(
+        old_db,
+        ("CREATE TABLE biomedical_concept_surrogate_new (id INTEGER)", ()),
+        ("CREATE TABLE biomedical_concept_surrogate_audit_new (id INTEGER)", ()),
+    )
+
+    m0129_global_bc_surrogates()
+
+    columns = {
+        r[1]
+        for r in _scratch(old_db, "PRAGMA table_info(biomedical_concept_surrogate)")
+    }
+    assert "soa_id" not in columns
+    assert "surrogate_uid" in columns
+
+
+def test_failed_migration_without_collisions_leaves_nothing(old_db, monkeypatch):
+    """No uid to renumber means no UPDATE before the CREATE, the path
+    where the old code committed the CREATE on its own."""
+    from soa_builder.web.migrations import m0129_global_bc_surrogates as m0129
+
+    _scratch_write(
+        old_db,
+        ("DELETE FROM biomedical_concept_surrogate WHERE id=2", ()),
+        ("DELETE FROM activity_surrogate WHERE soa_id=60", ()),
+    )
+
+    def _fail(cur):
+        raise sqlite3.OperationalError("simulated failure")
+
+    rebuild_audit_table = m0129._rebuild_audit_table
+    monkeypatch.setattr(m0129, "_rebuild_audit_table", _fail)
+    with pytest.raises(sqlite3.OperationalError):
+        m0129_global_bc_surrogates()
+
+    tables = {
+        r[0]
+        for r in _scratch(old_db, "SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    assert not {t for t in tables if t.endswith("_new")}
+
+    monkeypatch.setattr(m0129, "_rebuild_audit_table", rebuild_audit_table)
+    m0129_global_bc_surrogates()
