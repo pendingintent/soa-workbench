@@ -1,5 +1,7 @@
 """_freeze_helpers: rollback (split from _freeze_helpers.py)."""
 
+import logging
+
 from ...services.studies import STUDY_DESIGN_COLUMNS
 from ._shared import (
     ACTIVITY_ID_CHILD_TABLES,
@@ -20,6 +22,14 @@ from ._shared import (
 )
 from .capture import _TIMELINE_DURATION_COLUMNS, _table_columns
 from .store import _create_freeze, _get_freeze
+
+logger = logging.getLogger("soa_builder.web.routers._freeze_helpers.rollback")
+
+# DSS and CRF assignments name a concept on their activity.
+_CONCEPT_ASSIGNMENT_TABLES = {
+    "dss": "activity_concept_dss",
+    "crf": "activity_concept_crf",
+}
 
 
 def _safety_freeze_label(soa_id: int, target_label: Optional[str]) -> str:
@@ -139,6 +149,36 @@ def _remap_activity_children(cur, soa_id: int, activity_id_map: dict) -> int:
     return _remap_row_id_children(
         cur, soa_id, ACTIVITY_ID_CHILD_TABLES, "activity_id", activity_id_map
     )
+
+
+def _drop_unmatched_concept_assignments(cur, soa_id: int) -> dict:
+    """Delete the study's DSS and CRF assignments whose code is not on
+    their activity after the restore (#477).
+
+    _remap_activity_children re-points these rows before the snapshot's
+    concepts are restored, so it only checks the activity. An
+    assignment for a concept the snapshot lacks would otherwise
+    survive and come back if the concept is added again. Same rule as
+    m0126. Call after activity_concept is restored. Returns
+    {"dss": n, "crf": n}.
+    """
+    dropped = {}
+    for key, table in _CONCEPT_ASSIGNMENT_TABLES.items():
+        if not _table_has_columns(
+            cur, table, ("soa_id", "activity_id", "concept_code")
+        ):
+            dropped[key] = 0
+            continue
+        cur.execute(
+            f"DELETE FROM {table} WHERE soa_id=? AND NOT EXISTS"
+            " (SELECT 1 FROM activity_concept ac"
+            f" WHERE ac.soa_id={table}.soa_id"
+            f" AND ac.activity_id={table}.activity_id"
+            f" AND ac.concept_code={table}.concept_code)",
+            (soa_id,),
+        )
+        dropped[key] = cur.rowcount
+    return dropped
 
 
 def _remap_element_children(cur, soa_id: int, element_id_map: dict) -> int:
@@ -777,6 +817,16 @@ def _rollback_freeze(soa_id: int, freeze_id: int) -> dict:
                     )
             _upsert_biomedical_concept(cur, soa_id, concept_uid, title, code)
             inserted_concepts += 1
+    # Concepts are back; assignments for any others go (#477).
+    assignments_dropped = _drop_unmatched_concept_assignments(cur, soa_id)
+    if any(assignments_dropped.values()):
+        logger.info(
+            "Rollback of SOA %s to freeze %s dropped DSS/CRF assignments"
+            " whose concept was not restored: %s",
+            soa_id,
+            freeze_id,
+            assignments_dropped,
+        )
     conn.commit()
     conn.close()
     return {
@@ -799,6 +849,7 @@ def _rollback_freeze(soa_id: int, freeze_id: int) -> dict:
         "cells_skipped_missing_instance": skipped_missing_instance,
         "cells_skipped": skipped_cells,
         "concept_mappings_restored": inserted_concepts,
+        "concept_assignments_dropped": assignments_dropped,
         "elements_restored": elements_restored,
         "epochs_restored": len(snap_epochs),
         "arms_restored": len(snap_arms),

@@ -44,7 +44,8 @@ REBUILT = {
 }
 
 # Not captured, but keyed on activity.id, which rollback reassigns:
-# rows are re-pointed to the restored activity or dropped with it.
+# rows are re-pointed to the restored activity or dropped with it,
+# and dropped when their concept is not restored to it (#477).
 ACTIVITY_ID_REMAPPED = frozenset({"activity_concept_dss", "activity_concept_crf"})
 
 # Not captured, but keyed on the integer element.id, which rollback
