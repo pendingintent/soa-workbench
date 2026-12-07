@@ -24,6 +24,11 @@ STANDARD = [
     ),
     ("_record_instance_audit", "instance_audit", "instance_id"),
     (
+        "_record_eligibility_criterion_audit",
+        "eligibility_criterion_audit",
+        "eligibility_criterion_id",
+    ),
+    (
         "_record_decision_instance_audit",
         "decision_instance_audit",
         "decision_instance_id",
@@ -75,6 +80,7 @@ STANDARD = [
     ("_record_indication_audit", "indication_audit", "indication_id"),
     ("_record_person_audit", "person_audit", "person_id"),
     ("_record_study_identifier_audit", "study_identifier_audit", "si_id"),
+    ("_record_study_design_audit", "study_design_audit", "study_design_id"),
 ]
 SOA_ID = 990001
 
@@ -95,8 +101,48 @@ def test_every_recorder_is_covered():
     recorders = {
         n for n in dir(audit) if n.startswith("_record_") and n != "_record_audit"
     }
-    covered = {name for name, _, _ in STANDARD} | {"_record_reorder_audit"}
+    covered = {name for name, _, _ in STANDARD} | {
+        "_record_reorder_audit",
+        "_record_concept_group_audit",
+    }
     assert recorders == covered
+
+
+def _last_concept_group_row(uid: str):
+    conn = db_connect()
+    try:
+        return conn.execute(
+            "SELECT concept_group_id, action, before_json, after_json,"
+            " performed_at FROM concept_group_audit WHERE concept_group_uid=?"
+            " ORDER BY id DESC LIMIT 1",
+            (uid,),
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def test_concept_group_recorder_writes_row():
+    audit._record_concept_group_audit(
+        "update", 42, "ConceptGroup_recorder", before={"a": 1}, after={"a": 2}
+    )
+    group_id, action, before, after, performed_at = _last_concept_group_row(
+        "ConceptGroup_recorder"
+    )
+    assert (group_id, action) == (42, "update")
+    assert json.loads(before) == {"a": 1} and json.loads(after) == {"a": 2}
+    assert performed_at
+
+
+def test_concept_group_audit_joins_caller_transaction():
+    conn = db_connect()
+    try:
+        audit._record_concept_group_audit(
+            "create", 99, "ConceptGroup_rolled_back", after={"x": 1}, cur=conn.cursor()
+        )
+        conn.rollback()
+    finally:
+        conn.close()
+    assert _last_concept_group_row("ConceptGroup_rolled_back") is None
 
 
 @pytest.mark.parametrize("name,table,id_col", STANDARD, ids=[s[0] for s in STANDARD])

@@ -17,6 +17,32 @@ from usdm.generate_biomedical_concept_properties import (
 )
 
 from .m0114_repair_audit_tables import m0114_repair_audit_tables
+from .m0115_wizard_state import m0115_wizard_state
+from .m0116_model_planned_duration import m0116_model_planned_duration
+from .m0117_population_age_sex import m0117_population_age_sex
+from .m0118_eligibility_criteria import m0118_eligibility_criteria
+from .m0119_dedupe_extension_attribute_uids import (
+    m0119_dedupe_extension_attribute_uids,
+)
+from .m0120_embedded_copy_uid import m0120_embedded_copy_uid
+from .m0121_sponsor_role_from_org_type import m0121_sponsor_role_from_org_type
+from .m0122_study_design_audit import m0122_study_design_audit
+from .m0123_global_uid_counter import m0123_global_uid_counter
+from .m0124_concept_group_audit import m0124_concept_group_audit
+from .m0125_remove_orphaned_activity_rows import (
+    m0125_remove_orphaned_activity_rows,
+)
+from .m0126_remove_orphaned_concept_assignments import (
+    m0126_remove_orphaned_concept_assignments,
+)
+from .m0127_remove_orphaned_concept_assignments_again import (
+    m0127_remove_orphaned_concept_assignments_again,
+)
+from .m0128_concept_group_withdrawn import m0128_concept_group_withdrawn
+from .m0129_global_bc_surrogates import m0129_global_bc_surrogates
+from .m0130_scope_unscoped_study_identifiers import (
+    m0130_scope_unscoped_study_identifiers,
+)
 from .legacy_amendments import (
     _migrate_add_amendment_geographic_scope_audit_table,
     _migrate_add_amendment_geographic_scope_table,
@@ -370,6 +396,37 @@ MIGRATIONS = (
     ("migrate_add_uid_counter_table", _migrate_add_uid_counter_table),
     ("migrate_index_all_soa_id_tables", _migrate_index_all_soa_id_tables),
     ("m0114_repair_audit_tables", m0114_repair_audit_tables),
+    ("m0115_wizard_state", m0115_wizard_state),
+    ("m0116_model_planned_duration", m0116_model_planned_duration),
+    ("m0117_population_age_sex", m0117_population_age_sex),
+    ("m0118_eligibility_criteria", m0118_eligibility_criteria),
+    (
+        "m0119_dedupe_extension_attribute_uids",
+        m0119_dedupe_extension_attribute_uids,
+    ),
+    ("m0120_embedded_copy_uid", m0120_embedded_copy_uid),
+    ("m0121_sponsor_role_from_org_type", m0121_sponsor_role_from_org_type),
+    ("m0122_study_design_audit", m0122_study_design_audit),
+    ("m0123_global_uid_counter", m0123_global_uid_counter),
+    ("m0124_concept_group_audit", m0124_concept_group_audit),
+    (
+        "m0125_remove_orphaned_activity_rows",
+        m0125_remove_orphaned_activity_rows,
+    ),
+    (
+        "m0126_remove_orphaned_concept_assignments",
+        m0126_remove_orphaned_concept_assignments,
+    ),
+    (
+        "m0127_remove_orphaned_concept_assignments_again",
+        m0127_remove_orphaned_concept_assignments_again,
+    ),
+    ("m0128_concept_group_withdrawn", m0128_concept_group_withdrawn),
+    ("m0129_global_bc_surrogates", m0129_global_bc_surrogates),
+    (
+        "m0130_scope_unscoped_study_identifiers",
+        m0130_scope_unscoped_study_identifiers,
+    ),
 )
 
 # name -> why it must keep running on every boot

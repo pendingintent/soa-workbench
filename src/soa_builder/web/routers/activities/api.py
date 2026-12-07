@@ -13,10 +13,8 @@ from ._shared import (
     List,
     Request,
     _connect,
-    _get_next_concept_uid,
     _record_activity_audit,
     _record_reorder_audit,
-    _table_has_columns,
     html,
     router,
     soa_exists,
@@ -361,134 +359,44 @@ def set_activity_concepts(
     concept_codes: List[str],
     background_tasks: BackgroundTasks,
 ):
-    """Reconcile assigned concept codes; unchanged codes keep their UID untouched."""
+    """Reconcile assigned concept codes; unchanged codes keep their UID untouched.
+
+    Removed and added codes are each audited (remove_concepts,
+    add_concepts) in the same transaction as the change.
+    """
+    from ...services import concepts as concepts_service
+
     if not soa_exists(soa_id):
         raise HTTPException(404, "SOA not found")
-    conn = _connect()
-    cur = conn.cursor()
-    cur.execute("SELECT 1 FROM activity WHERE id=? AND soa_id=?", (activity_id, soa_id))
-    if not cur.fetchone():
-        conn.close()
-        raise HTTPException(404, "Activity not found")
-    ac_has_soa = _table_has_columns(cur, "activity_concept", ("soa_id",))
-    ac_has_actuid = _table_has_columns(cur, "activity_concept", ("activity_uid",))
-    ac_has_conceptuid = _table_has_columns(cur, "activity_concept", ("concept_uid",))
-    # Capture existing (code, uid) pairs to diff against the request.
-    if ac_has_soa:
-        if ac_has_conceptuid:
-            cur.execute(
-                "SELECT concept_code, concept_uid FROM activity_concept"
-                " WHERE activity_id=? AND soa_id=?",
-                (activity_id, soa_id),
-            )
-        else:
-            cur.execute(
-                "SELECT concept_code, NULL FROM activity_concept"
-                " WHERE activity_id=? AND soa_id=?",
-                (activity_id, soa_id),
-            )
-    else:
-        cur.execute(
-            "SELECT concept_code, NULL FROM activity_concept WHERE activity_id=?",
-            (activity_id,),
-        )
-    old_pairs = cur.fetchall()
-    old_codes = {code for code, _uid in old_pairs}
     new_codes = list(dict.fromkeys(c.strip() for c in concept_codes if c.strip()))
-    new_codes_set = set(new_codes)
-    to_remove_pairs = [
-        (code, uid) for code, uid in old_pairs if code not in new_codes_set
-    ]
-    to_add = [code for code in new_codes if code not in old_codes]
-
-    if to_remove_pairs:
-        remove_codes = [code for code, _uid in to_remove_pairs]
-        placeholders = ",".join("?" for _ in remove_codes)
-        if ac_has_soa:
-            cur.execute(
-                "DELETE FROM activity_concept WHERE activity_id=? AND soa_id=?"
-                f" AND concept_code IN ({placeholders})",
-                (activity_id, soa_id, *remove_codes),
-            )
-        else:
-            cur.execute(
-                "DELETE FROM activity_concept WHERE activity_id=?"
-                f" AND concept_code IN ({placeholders})",
-                (activity_id, *remove_codes),
-            )
-    concepts = fetch_biomedical_concepts()
-    lookup = {c["code"]: c["title"] for c in concepts}
-    # Fetch activity_uid once for inserts
-    cur.execute("SELECT activity_uid FROM activity WHERE id=?", (activity_id,))
-    row = cur.fetchone()
-    activity_uid = row[0] if row else None
-    from ...services.concepts import (
-        _upsert_biomedical_concept,
-        _enrich_biomedical_concept_bg,
-        _enrich_code_bg,
-        _cleanup_orphaned_concept_rows,
-        _populate_biomedical_concept_properties_bg,
-    )
-
-    inserted = 0
-    for ccode in to_add:
-        title = lookup.get(ccode, ccode)
-        concept_uid = _get_next_concept_uid(cur, soa_id) if ac_has_conceptuid else None
-        if ac_has_soa and ac_has_actuid:
-            if ac_has_conceptuid:
-                cur.execute(
-                    "INSERT INTO activity_concept (soa_id, activity_id, activity_uid, concept_uid, concept_code, concept_title) VALUES (?,?,?,?,?,?)",
-                    (soa_id, activity_id, activity_uid, concept_uid, ccode, title),
-                )
-            else:
-                cur.execute(
-                    "INSERT INTO activity_concept (soa_id, activity_id, activity_uid, concept_code, concept_title) VALUES (?,?,?,?,?)",
-                    (soa_id, activity_id, activity_uid, ccode, title),
-                )
-        elif ac_has_actuid:
-            if ac_has_conceptuid:
-                cur.execute(
-                    "INSERT INTO activity_concept (activity_id, activity_uid, concept_uid, concept_code, concept_title) VALUES (?,?,?,?,?)",
-                    (activity_id, activity_uid, concept_uid, ccode, title),
-                )
-            else:
-                cur.execute(
-                    "INSERT INTO activity_concept (activity_id, activity_uid, concept_code, concept_title) VALUES (?,?,?,?)",
-                    (activity_id, activity_uid, ccode, title),
-                )
-        elif ac_has_soa:
-            if ac_has_conceptuid:
-                cur.execute(
-                    "INSERT INTO activity_concept (soa_id, activity_id, concept_uid, concept_code, concept_title) VALUES (?,?,?,?,?)",
-                    (soa_id, activity_id, concept_uid, ccode, title),
-                )
-            else:
-                cur.execute(
-                    "INSERT INTO activity_concept (soa_id, activity_id, concept_code, concept_title) VALUES (?,?,?,?)",
-                    (soa_id, activity_id, ccode, title),
-                )
-        else:
-            if ac_has_conceptuid:
-                cur.execute(
-                    "INSERT INTO activity_concept (activity_id, concept_uid, concept_code, concept_title) VALUES (?,?,?,?)",
-                    (activity_id, concept_uid, ccode, title),
-                )
-            else:
-                cur.execute(
-                    "INSERT INTO activity_concept (activity_id, concept_code, concept_title) VALUES (?,?,?)",
-                    (activity_id, ccode, title),
-                )
-        _upsert_biomedical_concept(cur, soa_id, concept_uid, title, ccode)
-        background_tasks.add_task(_enrich_biomedical_concept_bg, ccode, soa_id)
-        background_tasks.add_task(_enrich_code_bg, ccode, soa_id)
-        background_tasks.add_task(
-            _populate_biomedical_concept_properties_bg,
-            ccode,
-            concept_uid,
-            soa_id,
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT 1 FROM activity WHERE id=? AND soa_id=?", (activity_id, soa_id)
         )
-        inserted += 1
-    _cleanup_orphaned_concept_rows(cur, soa_id, to_remove_pairs)
-    conn.commit()
-    conn.close()
+        if not cur.fetchone():
+            raise HTTPException(404, "Activity not found")
+        if new_codes:
+            placeholders = ",".join("?" for _ in new_codes)
+            concepts_service.remove_activity_concepts(
+                cur,
+                soa_id,
+                activity_id,
+                "manual",
+                f"concept_code NOT IN ({placeholders})",
+                new_codes,
+            )
+        else:
+            concepts_service.remove_activity_concepts(
+                cur, soa_id, activity_id, "manual"
+            )
+        lookup = {c["code"]: c["title"] for c in fetch_biomedical_concepts()}
+        added = concepts_service.add_activity_concepts(
+            cur, soa_id, activity_id, new_codes, "manual", titles=lookup
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    concepts_service.queue_concept_enrichment(background_tasks, soa_id, added)
     return {"activity_id": activity_id, "concepts_set": len(new_codes)}

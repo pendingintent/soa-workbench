@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "soa-workbench": {
+      "command": ".venv/bin/soa-mcp",
+      "args": [],
+      "env": {
+        "SOA_BUILDER_DB": "${SOA_BUILDER_DB:-soa_builder_web.db}"
+      }
+    },
+    "core-mcp": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "${CORE_MCP_DIR:-../core-mcp-server}",
+        "run",
+        "core-mcp"
+      ],
+      "env": {
+        "CORE_DIR": "${CORE_DIR:-../cdisc-rules-engine}"
+      }
+    }
+  }
+}

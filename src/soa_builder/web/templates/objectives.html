@@ -73,7 +73,7 @@
     </form>
     <td>
       <form method="post" action="/ui/soa/{{ soa_id }}/objectives/{{ obj.id }}/delete"
-            onsubmit="return confirm('Delete {{ obj.objective_uid }}? Child endpoints will be orphaned.');"
+            data-confirm="Delete {{ obj.objective_uid }}? Child endpoints will be orphaned." onsubmit="return confirm(this.dataset.confirm);"
             class="fz-inline-form">
         <button type="submit" class="am-btn am-btn-danger am-btn-sm">Delete</button>
       </form>
@@ -186,7 +186,7 @@
         </form>
         <td>
           <form method="post" action="/ui/soa/{{ soa_id }}/endpoints/{{ ep.id }}/delete"
-                onsubmit="return confirm('Delete {{ ep.endpoint_uid }}?');"
+                data-confirm="Delete {{ ep.endpoint_uid }}?" onsubmit="return confirm(this.dataset.confirm);"
                 class="fz-inline-form">
             <button type="submit" class="am-btn am-btn-danger am-btn-sm">Delete</button>
           </form>
@@ -229,7 +229,7 @@
     </td>
     <td>
       <form method="post" action="/ui/soa/{{ soa_id }}/endpoints/{{ ep.id }}/delete"
-            onsubmit="return confirm('Delete {{ ep.endpoint_uid }}?');"
+            data-confirm="Delete {{ ep.endpoint_uid }}?" onsubmit="return confirm(this.dataset.confirm);"
             class="fz-inline-form">
         <button type="submit" class="am-btn am-btn-danger am-btn-sm">Delete</button>
       </form>

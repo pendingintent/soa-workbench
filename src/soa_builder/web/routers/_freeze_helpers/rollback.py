@@ -1,7 +1,11 @@
 """_freeze_helpers: rollback (split from _freeze_helpers.py)."""
 
+import logging
+
+from ...services.studies import STUDY_DESIGN_COLUMNS
 from ._shared import (
     ACTIVITY_ID_CHILD_TABLES,
+    ELEMENT_ID_CHILD_TABLES,
     HTTPException,
     Optional,
     _BC_CODE_CHAIN_TABLES,
@@ -10,13 +14,22 @@ from ._shared import (
     _table_has_columns,
     datetime,
     reserve_decision_uid_floor,
+    reserve_element_uid_floor,
     reserve_encounter_uid_floor,
     reserve_instance_uid_floor,
     reserve_timeline_uid_floor,
     timezone,
 )
-from .capture import _table_columns
+from .capture import _TIMELINE_DURATION_COLUMNS, _table_columns
 from .store import _create_freeze, _get_freeze
+
+logger = logging.getLogger("soa_builder.web.routers._freeze_helpers.rollback")
+
+# DSS and CRF assignments name a concept on their activity.
+_CONCEPT_ASSIGNMENT_TABLES = {
+    "dss": "activity_concept_dss",
+    "crf": "activity_concept_crf",
+}
 
 
 def _safety_freeze_label(soa_id: int, target_label: Optional[str]) -> str:
@@ -103,31 +116,76 @@ def _delete_bc_code_chain(cur, soa_id: int) -> None:
         )
 
 
-def _remap_activity_children(cur, soa_id: int, activity_id_map: dict) -> int:
-    """Re-point rows keyed on old activity ids; drop unmapped ones.
+def _remap_row_id_children(cur, soa_id: int, tables, column: str, id_map: dict) -> int:
+    """Re-point rows whose ``column`` holds an old parent row id;
+    drop unmapped ones.
 
     Returns the number of rows dropped. Updates go row by row through
     the child's own id, so an old id can never collide with a new one.
     """
     dropped = 0
-    for table in ACTIVITY_ID_CHILD_TABLES:
-        if not _table_has_columns(cur, table, ("id", "activity_id", "soa_id")):
+    for table in tables:
+        if not _table_has_columns(cur, table, ("id", column, "soa_id")):
             continue
         cur.execute(
-            f"SELECT id, activity_id FROM {table} WHERE soa_id=?",
+            f"SELECT id, {column} FROM {table} WHERE soa_id=?",
             (soa_id,),
         )
-        for row_id, old_activity_id in cur.fetchall():
-            new_activity_id = activity_id_map.get(old_activity_id)
-            if new_activity_id is None:
+        for row_id, old_parent_id in cur.fetchall():
+            new_parent_id = id_map.get(old_parent_id)
+            if new_parent_id is None:
                 cur.execute(f"DELETE FROM {table} WHERE id=?", (row_id,))
                 dropped += 1
             else:
                 cur.execute(
-                    f"UPDATE {table} SET activity_id=? WHERE id=?",
-                    (new_activity_id, row_id),
+                    f"UPDATE {table} SET {column}=? WHERE id=?",
+                    (new_parent_id, row_id),
                 )
     return dropped
+
+
+def _remap_activity_children(cur, soa_id: int, activity_id_map: dict) -> int:
+    """Re-point rows keyed on old activity ids; drop unmapped ones."""
+    return _remap_row_id_children(
+        cur, soa_id, ACTIVITY_ID_CHILD_TABLES, "activity_id", activity_id_map
+    )
+
+
+def _drop_unmatched_concept_assignments(cur, soa_id: int) -> dict:
+    """Delete the study's DSS and CRF assignments whose code is not on
+    their activity after the restore (#477).
+
+    _remap_activity_children re-points these rows before the snapshot's
+    concepts are restored, so it only checks the activity. An
+    assignment for a concept the snapshot lacks would otherwise
+    survive and come back if the concept is added again. Same rule as
+    m0126. Call after activity_concept is restored. Returns
+    {"dss": n, "crf": n}.
+    """
+    dropped = {}
+    for key, table in _CONCEPT_ASSIGNMENT_TABLES.items():
+        if not _table_has_columns(
+            cur, table, ("soa_id", "activity_id", "concept_code")
+        ):
+            dropped[key] = 0
+            continue
+        cur.execute(
+            f"DELETE FROM {table} WHERE soa_id=? AND NOT EXISTS"
+            " (SELECT 1 FROM activity_concept ac"
+            f" WHERE ac.soa_id={table}.soa_id"
+            f" AND ac.activity_id={table}.activity_id"
+            f" AND ac.concept_code={table}.concept_code)",
+            (soa_id,),
+        )
+        dropped[key] = cur.rowcount
+    return dropped
+
+
+def _remap_element_children(cur, soa_id: int, element_id_map: dict) -> int:
+    """Re-point rows keyed on old element row ids; drop unmapped ones."""
+    return _remap_row_id_children(
+        cur, soa_id, ELEMENT_ID_CHILD_TABLES, "element_id", element_id_map
+    )
 
 
 def _restore_rows(cur, soa_id: int, table: str, rows, enabled: bool) -> int:
@@ -146,6 +204,52 @@ def _restore_rows(cur, soa_id: int, table: str, rows, enabled: bool) -> int:
         )
         written += 1
     return written
+
+
+def _live_timeline_durations(cur, soa_id: int, snap_timelines) -> dict:
+    """Planned durations of the live timelines, by uid, when the
+    snapshot predates them (no planned_duration_* keys, taken before
+    m0116). Rollback then keeps each timeline's live duration, as it
+    does for study design fields an older freeze lacks."""
+    if not snap_timelines or any("planned_duration_text" in t for t in snap_timelines):
+        return {}
+    if not _table_has_columns(cur, "schedule_timelines", _TIMELINE_DURATION_COLUMNS):
+        return {}
+    cur.execute(
+        f"SELECT schedule_timeline_uid, {','.join(_TIMELINE_DURATION_COLUMNS)}"
+        " FROM schedule_timelines WHERE soa_id=?",
+        (soa_id,),
+    )
+    return {row[0]: row[1:] for row in cur.fetchall() if row[0]}
+
+
+def _keep_timeline_durations(cur, soa_id: int, durations: dict) -> None:
+    """Write live durations back onto restored timelines with the same
+    uid (see _live_timeline_durations)."""
+    sets = ", ".join(f"{col}=?" for col in _TIMELINE_DURATION_COLUMNS)
+    for uid, values in durations.items():
+        cur.execute(
+            f"UPDATE schedule_timelines SET {sets}"
+            " WHERE soa_id=? AND schedule_timeline_uid=?",
+            (*values, soa_id, uid),
+        )
+
+
+def _restore_study_design(cur, soa_id: int, design: Optional[dict]) -> None:
+    """Write the frozen study design fields back to the soa row."""
+    if design is None:
+        return
+    live = _table_columns(cur, "soa")
+    cols = [c for c in STUDY_DESIGN_COLUMNS if c in live]
+    values = [design.get(c) for c in cols]
+    # NOT NULL DEFAULT 0 in the schema
+    if "planned_age_is_approximate" in cols:
+        i = cols.index("planned_age_is_approximate")
+        values[i] = values[i] or 0
+    cur.execute(
+        "UPDATE soa SET " + ", ".join(f"{c}=?" for c in cols) + " WHERE id=?",
+        (*values, soa_id),
+    )
 
 
 def _rollback_freeze(soa_id: int, freeze_id: int) -> dict:
@@ -178,11 +282,15 @@ def _rollback_freeze(soa_id: int, freeze_id: int) -> dict:
     snap_instances = snap.get("instances")
     snap_timelines = snap.get("schedule_timelines")
     snap_decisions = snap.get("decision_instances")
+    # Freezes taken before migration m0118 have no criteria key; their
+    # rollback leaves the live criteria alone.
+    snap_eligibility = snap.get("eligibility_criteria")
     snap_study_cells = snap.get("study_cells")
     restore_encounters = snap_encounters is not None
     restore_instances = snap_instances is not None
     restore_timelines = snap_timelines is not None
     restore_decisions = snap_decisions is not None
+    restore_eligibility = snap_eligibility is not None
     # Study cells need element_uid (NOT NULL) and elements that kept
     # their element_id; only newer captures provide both.
     restore_study_cells = (
@@ -196,6 +304,9 @@ def _rollback_freeze(soa_id: int, freeze_id: int) -> dict:
     legacy_visits = not instance_axis and not restore_encounters
     conn = _connect()
     cur = conn.cursor()
+    restore_eligibility = restore_eligibility and _table_has_columns(
+        cur, "eligibility_criterion", ("criterion_uid",)
+    )
     # Rollback re-creates snapshot UIDs and drops post-freeze ones. Keep
     # the UID counters past both so a removed UID is never reissued.
     # Must run before the deletes below (the seed reads live rows).
@@ -273,12 +384,31 @@ def _rollback_freeze(soa_id: int, freeze_id: int) -> dict:
         cur.execute("DELETE FROM visit WHERE soa_id=?", (soa_id,))
     if restore_instances:
         cur.execute("DELETE FROM instances WHERE soa_id=?", (soa_id,))
+    live_durations = (
+        _live_timeline_durations(cur, soa_id, snap_timelines)
+        if restore_timelines
+        else {}
+    )
     if restore_timelines:
         cur.execute("DELETE FROM schedule_timelines WHERE soa_id=?", (soa_id,))
     if restore_decisions:
         cur.execute("DELETE FROM decision_instances WHERE soa_id=?", (soa_id,))
+    if restore_eligibility:
+        cur.execute("DELETE FROM eligibility_criterion WHERE soa_id=?", (soa_id,))
     if restore_study_cells:
         cur.execute("DELETE FROM study_cell WHERE soa_id=?", (soa_id,))
+    # Element children hold the live element.id, so remember each live
+    # row's immutable uid to re-point them after elements are restored.
+    cur.execute("SELECT id, element_id FROM element WHERE soa_id=?", (soa_id,))
+    live_element_uid = {r[0]: r[1] for r in cur.fetchall()}
+    # Keep the counter past live and restored uids, so an element the
+    # rollback drops never has its uid (and so its children) reissued.
+    reserve_element_uid_floor(
+        cur,
+        soa_id,
+        [u for u in live_element_uid.values() if u]
+        + [e.get("element_id") for e in (elements or []) if e.get("element_id")],
+    )
     cur.execute("DELETE FROM element WHERE soa_id=?", (soa_id,))
     for ca in snap_code_assocs:
         stored_code = ca.get("code")
@@ -437,9 +567,16 @@ def _rollback_freeze(soa_id: int, freeze_id: int) -> dict:
     timelines_written = _restore_rows(
         cur, soa_id, "schedule_timelines", snap_timelines, restore_timelines
     )
+    _keep_timeline_durations(cur, soa_id, live_durations)
     decisions_written = _restore_rows(
         cur, soa_id, "decision_instances", snap_decisions, restore_decisions
     )
+    _restore_rows(
+        cur, soa_id, "eligibility_criterion", snap_eligibility, restore_eligibility
+    )
+    # Freezes taken before study design capture have no study_design
+    # key; their rollback leaves the live design fields alone.
+    _restore_study_design(cur, soa_id, snap.get("study_design"))
     study_cells_written = _restore_rows(
         cur, soa_id, "study_cell", snap_study_cells, restore_study_cells
     )
@@ -558,6 +695,7 @@ def _rollback_freeze(soa_id: int, freeze_id: int) -> dict:
         else:
             skipped_cells += 1
     elements_restored = 0
+    new_id_by_element_uid = {}
     element_cols = _table_columns(cur, "element")
     for el in sorted(elements, key=lambda x: x.get("order_index", 0)):
         el_cols = ["soa_id", "name", "label", "description", "testrl"]
@@ -580,7 +718,15 @@ def _rollback_freeze(soa_id: int, freeze_id: int) -> dict:
             f"VALUES ({','.join('?' * len(el_cols))})",
             el_vals,
         )
+        if el.get("element_id"):
+            new_id_by_element_uid[el["element_id"]] = cur.lastrowid
         elements_restored += 1
+    live_to_new_element_id = {
+        live_id: new_id_by_element_uid[uid]
+        for live_id, uid in live_element_uid.items()
+        if uid in new_id_by_element_uid
+    }
+    _remap_element_children(cur, soa_id, live_to_new_element_id)
     inserted_concepts = 0
     for old_aid, concept_list in concepts_map.items():
         new_aid = activity_id_map.get(int(old_aid))
@@ -671,6 +817,16 @@ def _rollback_freeze(soa_id: int, freeze_id: int) -> dict:
                     )
             _upsert_biomedical_concept(cur, soa_id, concept_uid, title, code)
             inserted_concepts += 1
+    # Concepts are back; assignments for any others go (#477).
+    assignments_dropped = _drop_unmatched_concept_assignments(cur, soa_id)
+    if any(assignments_dropped.values()):
+        logger.info(
+            "Rollback of SOA %s to freeze %s dropped DSS/CRF assignments"
+            " whose concept was not restored: %s",
+            soa_id,
+            freeze_id,
+            assignments_dropped,
+        )
     conn.commit()
     conn.close()
     return {
@@ -693,6 +849,7 @@ def _rollback_freeze(soa_id: int, freeze_id: int) -> dict:
         "cells_skipped_missing_instance": skipped_missing_instance,
         "cells_skipped": skipped_cells,
         "concept_mappings_restored": inserted_concepts,
+        "concept_assignments_dropped": assignments_dropped,
         "elements_restored": elements_restored,
         "epochs_restored": len(snap_epochs),
         "arms_restored": len(snap_arms),

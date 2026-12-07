@@ -11,6 +11,7 @@ from ..utils import get_cdisc_api_key as _get_cdisc_api_key
 from ..utils import get_cdisc_crf_api_key as _get_cdisc_crf_api_key
 from ..utils import get_cdisc_crf_subscription_key as _get_cdisc_crf_subscription_key
 from ..utils import get_concepts_override as _get_concepts_override
+from ..utils import get_next_alias_code_uid, get_next_code_uid
 from ..utils import table_has_columns as _table_has_columns
 from typing import Optional
 import json
@@ -956,7 +957,7 @@ def _get_activity_concepts(activity_id: int):
     if has_soa and has_group:
         cur.execute(
             "SELECT ac.concept_code, ac.concept_title, "
-            "ac.concept_group_uid, cg.name AS group_name "
+            "ac.concept_group_uid, cg.name AS group_name, cg.withdrawn_at "
             "FROM activity_concept ac "
             "LEFT JOIN concept_group cg "
             "ON cg.concept_group_uid=ac.concept_group_uid "
@@ -971,6 +972,7 @@ def _get_activity_concepts(activity_id: int):
                 "title": r[1],
                 "concept_group_uid": r[2],
                 "group_name": r[3],
+                "group_withdrawn": bool(r[4]),
             }
             for r in cur.fetchall()
         ]
@@ -1022,7 +1024,8 @@ _CDISC_SCHEME_HEADING_ORDER = [
 def _get_concept_group_sections():
     """Return concept_group rows organized into "Add group" dropdown
     sections: one per CDISC classification scheme (in a fixed display
-    order), then "Custom Concept Groups" last. Only non-empty sections
+    order), then "Custom Concept Groups" last. CDISC groups withdrawn
+    upstream are left out: they can't be assigned (#455). Only non-empty sections
     are included. Each group dict has {id, concept_group_uid, name,
     label} — unchanged shape from before CDISC groups existed.
     """
@@ -1030,7 +1033,7 @@ def _get_concept_group_sections():
     cur = conn.cursor()
     cur.execute(
         "SELECT id, concept_group_uid, name, label, source, cdisc_scheme_name "
-        "FROM concept_group ORDER BY id"
+        "FROM concept_group WHERE withdrawn_at IS NULL ORDER BY id"
     )
     rows = cur.fetchall()
     conn.close()
@@ -1102,12 +1105,16 @@ def _get_bc_categories_for_cell(soa_id: int, activity_id: int):
 
 
 def _get_activity_surrogates(soa_id: int, activity_id: int):
-    """Return (surrogates, selected_surrogate_list, selected_surrogate_uids) for concepts_cell render."""
+    """Return (surrogates, selected_surrogate_list, selected_surrogate_uids) for concepts_cell render.
+
+    ``surrogates`` is every surrogate on the workbench: they are
+    shared by all studies (#467).
+    """
     conn = _connect()
     cur = conn.cursor()
     cur.execute(
-        "SELECT id, surrogate_uid, name, label FROM biomedical_concept_surrogate WHERE soa_id=? ORDER BY id",
-        (soa_id,),
+        "SELECT id, surrogate_uid, name, label"
+        " FROM biomedical_concept_surrogate ORDER BY id"
     )
     surrogates = [
         {"id": r[0], "surrogate_uid": r[1], "name": r[2], "label": r[3]}
@@ -1116,7 +1123,7 @@ def _get_activity_surrogates(soa_id: int, activity_id: int):
     cur.execute(
         "SELECT bcs.id, bcs.surrogate_uid, bcs.name, bcs.label "
         "FROM activity_surrogate asr "
-        "JOIN biomedical_concept_surrogate bcs ON bcs.surrogate_uid=asr.surrogate_uid AND bcs.soa_id=asr.soa_id "
+        "JOIN biomedical_concept_surrogate bcs ON bcs.surrogate_uid=asr.surrogate_uid "
         "JOIN activity a ON a.activity_uid=asr.activity_uid AND a.soa_id=asr.soa_id "
         "WHERE asr.soa_id=? AND a.id=?",
         (soa_id, activity_id),
@@ -1150,20 +1157,7 @@ def _upsert_code(cur, soa_id: int, concept_code: str):
     row = cur.fetchone()
     if row:
         return row[0]  # pre-existing — return uid, do not re-insert
-    cur.execute(
-        "SELECT code_uid FROM code WHERE soa_id=? AND code_uid LIKE 'Code_%'"
-        " UNION"
-        " SELECT code_uid FROM code_association WHERE soa_id=? AND code_uid LIKE 'Code_%'",
-        (soa_id, soa_id),
-    )
-    existing = [x[0] for x in cur.fetchall() if x[0]]
-    n = 1
-    if existing:
-        try:
-            n = max(int(x.split("_")[1]) for x in existing) + 1
-        except (IndexError, TypeError, ValueError):
-            n = len(existing) + 1
-    uid = f"Code_{n}"
+    uid = get_next_code_uid(cur, soa_id)
     cur.execute(
         "INSERT INTO code (soa_id, code_uid, code) VALUES (?,?,?)",
         (soa_id, uid, concept_code),
@@ -1187,19 +1181,7 @@ def _upsert_alias_code(cur, soa_id: int, code_uid):
     row = cur.fetchone()
     if row:
         return row[0]
-    cur.execute(
-        "SELECT alias_code_uid FROM alias_code"
-        " WHERE soa_id=? AND alias_code_uid LIKE 'AliasCode_%'",
-        (soa_id,),
-    )
-    existing = [x[0] for x in cur.fetchall() if x[0]]
-    n = 1
-    if existing:
-        try:
-            n = max(int(x.split("_")[1]) for x in existing) + 1
-        except (IndexError, TypeError, ValueError):
-            n = len(existing) + 1
-    alias_uid = f"AliasCode_{n}"
+    alias_uid = get_next_alias_code_uid(cur, soa_id)
     cur.execute(
         "INSERT INTO alias_code (soa_id, alias_code_uid, standard_code) VALUES (?,?,?)",
         (soa_id, alias_uid, code_uid),
@@ -1301,28 +1283,13 @@ def _upsert_biomedical_concept(
     # always create a new code row for this BC (never reuse)
     alias_uid = None
     if concept_code:
-        cur.execute(
-            "SELECT code_uid FROM code WHERE soa_id=? AND code_uid LIKE 'Code_%'"
-            " UNION"
-            " SELECT code_uid FROM code_association WHERE soa_id=? AND code_uid LIKE 'Code_%'",
-            (soa_id, soa_id),
-        )
-        existing_codes = [x[0] for x in cur.fetchall() if x[0]]
-        code_n = max((int(x.split("_")[1]) for x in existing_codes), default=0) + 1
-        code_uid = f"Code_{code_n}"
+        code_uid = get_next_code_uid(cur, soa_id)
         cur.execute(
             "INSERT INTO code (soa_id, code_uid, code) VALUES (?,?,?)",
             (soa_id, code_uid, concept_code),
         )
         # always create a new alias_code row for this BC (never reuse)
-        cur.execute(
-            "SELECT alias_code_uid FROM alias_code"
-            " WHERE soa_id=? AND alias_code_uid LIKE 'AliasCode_%'",
-            (soa_id,),
-        )
-        existing_aliases = [x[0] for x in cur.fetchall() if x[0]]
-        alias_n = max((int(x.split("_")[1]) for x in existing_aliases), default=0) + 1
-        alias_uid = f"AliasCode_{alias_n}"
+        alias_uid = get_next_alias_code_uid(cur, soa_id)
         cur.execute(
             "INSERT INTO alias_code (soa_id, alias_code_uid, standard_code) VALUES (?,?,?)",
             (soa_id, alias_uid, code_uid),
@@ -1478,6 +1445,71 @@ def _populate_biomedical_concept_properties_bg(
         )
 
 
+def _delete_concept_code_chain(cur, soa_id: int, alias_uid) -> None:
+    """Delete the alias_code row a biomedical concept owned, and its
+    code row, unless anything else still points at them."""
+    if not alias_uid:
+        return
+    for table in (
+        "biomedical_concept",
+        "biomedical_concept_property",
+        "bcp_response_code",
+    ):
+        cur.execute(
+            f"SELECT 1 FROM {table} WHERE soa_id=? AND code=? LIMIT 1",
+            (soa_id, alias_uid),
+        )
+        if cur.fetchone():
+            return
+    cur.execute(
+        "SELECT standard_code FROM alias_code WHERE soa_id=? AND alias_code_uid=?",
+        (soa_id, alias_uid),
+    )
+    alias_row = cur.fetchone()
+    cur.execute(
+        "DELETE FROM alias_code WHERE soa_id=? AND alias_code_uid=?",
+        (soa_id, alias_uid),
+    )
+    code_uid = alias_row[0] if alias_row else None
+    if not code_uid:
+        return
+    cur.execute(
+        "SELECT 1 FROM alias_code WHERE soa_id=? AND standard_code=? LIMIT 1",
+        (soa_id, code_uid),
+    )
+    if not cur.fetchone():
+        cur.execute(
+            "DELETE FROM code WHERE soa_id=? AND code_uid=?", (soa_id, code_uid)
+        )
+
+
+def _delete_activity_concepts(cur, where_sql: str, params) -> int:
+    """Delete the activity_concept rows matching ``where_sql`` and clean
+    up the biomedical concepts this leaves unused, in every SoA hit.
+
+    Every path that unlinks concepts from activities must go through
+    here (or call _cleanup_orphaned_concept_rows itself); deleting
+    activity_concept rows alone leaves the concepts and their code
+    chains behind. ``where_sql`` is a constant SQL fragment from the
+    caller, with ``?`` placeholders for ``params``. Returns the number
+    of rows deleted.
+    """
+    cur.execute(
+        "SELECT soa_id, concept_code, concept_uid FROM activity_concept"
+        f" WHERE {where_sql}",
+        params,
+    )
+    rows = cur.fetchall()
+    cur.execute(f"DELETE FROM activity_concept WHERE {where_sql}", params)
+    removed_by_soa: dict = {}
+    for soa_id, concept_code, concept_uid in rows:
+        removed_by_soa.setdefault(soa_id, []).append((concept_code, concept_uid))
+    for soa_id, pairs in removed_by_soa.items():
+        if soa_id is not None:
+            _cleanup_orphaned_concept_rows(cur, soa_id, pairs)
+    return len(rows)
+
+
 def _cleanup_orphaned_concept_rows(cur, soa_id: int, removed_pairs) -> None:
     """Delete biomedical_concept/code/alias_code rows no longer referenced in this SoA.
 
@@ -1531,6 +1563,16 @@ def _cleanup_orphaned_concept_rows(cur, soa_id: int, removed_pairs) -> None:
                 " WHERE biomedical_concept_uid=? AND soa_id=?",
                 (concept_uid, soa_id),
             )
+            if bc_row:
+                # Each BC owns its own alias_code + code rows (see
+                # _upsert_biomedical_concept), so delete exactly those.
+                # Looking the chain up by C-code value instead could hit
+                # another BC's chain, or a code row owned by another
+                # entity that happens to share the value.
+                _delete_concept_code_chain(cur, soa_id, bc_row[1])
+                continue
+        # Legacy rows without a concept uid (or whose BC row is already
+        # gone): fall back to finding the chain by its C-code value.
         if not concept_code:
             continue
         cur.execute(
@@ -1591,3 +1633,198 @@ def _cleanup_orphaned_concept_rows(cur, soa_id: int, removed_pairs) -> None:
             "DELETE FROM code WHERE code_uid=? AND soa_id=?",
             (code_uid_val, soa_id),
         )
+
+
+_DSS_AUDIT_COLUMNS = ("dss_title", "dss_href", "dss_domain", "extension_attribute_uid")
+_CRF_AUDIT_COLUMNS = ("crf_title", "crf_href", "extension_attribute_uid")
+
+
+def _activity_uid(cur, soa_id: int, activity_id: int):
+    cur.execute(
+        "SELECT activity_uid FROM activity WHERE id=? AND soa_id=?",
+        (activity_id, soa_id),
+    )
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def add_activity_concepts(
+    cur,
+    soa_id: int,
+    activity_id: int,
+    codes,
+    source: str,
+    titles: Optional[dict] = None,
+    category_name: Optional[str] = None,
+) -> list:
+    """Add concept codes to an activity and audit the change.
+
+    Codes already on the activity are skipped. Each added code gets a
+    new concept uid and its biomedical concept. Writes one
+    ``add_concepts`` activity_audit entry in the caller's transaction,
+    or none when nothing was added. ``source`` is ``"manual"`` or
+    ``"category: <name>"``. Returns the added ``(code, concept_uid)``
+    pairs, for the caller to queue enrichment after it commits.
+    """
+    from ..audit import _record_activity_audit
+    from ..utils import get_next_concept_uid
+
+    titles = titles or {}
+    cur.execute(
+        "SELECT concept_code FROM activity_concept WHERE soa_id=? AND activity_id=?",
+        (soa_id, activity_id),
+    )
+    present = {r[0] for r in cur.fetchall()}
+    activity_uid = _activity_uid(cur, soa_id, activity_id)
+    added = []
+    for code in dict.fromkeys(c.strip() for c in codes if c and c.strip()):
+        if code in present:
+            continue
+        title = titles.get(code) or code
+        concept_uid = get_next_concept_uid(cur, soa_id)
+        cur.execute(
+            "INSERT INTO activity_concept (soa_id, activity_id, activity_uid,"
+            " concept_uid, concept_code, concept_title, bc_category_name)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (
+                soa_id,
+                activity_id,
+                activity_uid,
+                concept_uid,
+                code,
+                title,
+                category_name,
+            ),
+        )
+        _upsert_biomedical_concept(cur, soa_id, concept_uid, title, code)
+        added.append((code, concept_uid))
+    if added:
+        _record_activity_audit(
+            soa_id,
+            "add_concepts",
+            activity_id,
+            before=None,
+            after={
+                "activity_uid": activity_uid,
+                "source": source,
+                "concepts": [{"code": code, "concept_uid": uid} for code, uid in added],
+            },
+            cur=cur,
+        )
+    return added
+
+
+def _take_rows(cur, table: str, columns, soa_id, activity_id, codes) -> list:
+    placeholders = ",".join("?" for _ in codes)
+    where = f" WHERE soa_id=? AND activity_id=? AND concept_code IN ({placeholders})"
+    args = (soa_id, activity_id, *codes)
+    cur.execute(
+        f"SELECT concept_code, {', '.join(columns)} FROM {table}{where} ORDER BY id",
+        args,
+    )
+    rows = [{"code": r[0], **dict(zip(columns, r[1:]))} for r in cur.fetchall()]
+    cur.execute(f"DELETE FROM {table}{where}", args)
+    return rows
+
+
+def remove_concept_assignments(cur, soa_id: int, activity_id: int, codes) -> dict:
+    """Delete the activity's DSS and CRF assignments for ``codes``.
+
+    Call when those codes come off the activity, in the same
+    transaction. Returns ``{"dss": [...], "crf": [...]}``, the rows
+    removed, for the audit entry. With no codes it does nothing.
+    """
+    codes = list(dict.fromkeys(codes))
+    if not codes:
+        return {"dss": [], "crf": []}
+    return {
+        "dss": _take_rows(
+            cur, "activity_concept_dss", _DSS_AUDIT_COLUMNS, soa_id, activity_id, codes
+        ),
+        "crf": _take_rows(
+            cur, "activity_concept_crf", _CRF_AUDIT_COLUMNS, soa_id, activity_id, codes
+        ),
+    }
+
+
+def remove_activity_concepts(
+    cur,
+    soa_id: int,
+    activity_id: int,
+    source: str,
+    where_sql: str = "",
+    params=(),
+) -> list:
+    """Remove concepts from an activity and audit the change.
+
+    Removes the activity's concepts matching ``where_sql`` (a constant
+    SQL fragment with ``?`` placeholders for ``params``, ANDed with the
+    activity; empty for all), their DSS and CRF assignments, and the
+    biomedical concepts this leaves unused. Writes one
+    ``remove_concepts`` activity_audit entry in the caller's
+    transaction, listing each concept's group and category and the
+    assignments removed, or none when nothing matched. Returns the
+    removed codes.
+    """
+    from ..audit import _record_activity_audit
+
+    scope = "soa_id=? AND activity_id=?"
+    if where_sql:
+        scope += f" AND ({where_sql})"
+    args = (soa_id, activity_id, *params)
+    cur.execute(
+        "SELECT concept_code, concept_uid, concept_group_uid, bc_category_name"
+        f" FROM activity_concept WHERE {scope} ORDER BY id",
+        args,
+    )
+    concepts = [
+        {
+            "code": code,
+            "concept_uid": uid,
+            "concept_group_uid": group_uid,
+            "bc_category_name": category,
+        }
+        for code, uid, group_uid, category in cur.fetchall()
+    ]
+    if not concepts:
+        return []
+    # Every add path skips codes already on the activity, so a code
+    # has one row there and its assignments go with it.
+    codes = list(dict.fromkeys(c["code"] for c in concepts))
+    assignments = remove_concept_assignments(cur, soa_id, activity_id, codes)
+    _delete_activity_concepts(cur, scope, args)
+    _record_activity_audit(
+        soa_id,
+        "remove_concepts",
+        activity_id,
+        before={
+            "activity_uid": _activity_uid(cur, soa_id, activity_id),
+            "source": source,
+            "concepts": concepts,
+            **assignments,
+        },
+        after=None,
+        cur=cur,
+    )
+    return codes
+
+
+def queue_concept_enrichment(
+    background_tasks, soa_id: int, added, populate_properties: bool = True
+) -> None:
+    """Queue the background enrichment for concepts just added.
+
+    Call after the commit. ``added`` is what add_activity_concepts
+    returned. The tasks are looked up here at call time, so tests can
+    patch them on this module.
+    """
+    for code, concept_uid in added:
+        background_tasks.add_task(_enrich_biomedical_concept_bg, code, soa_id)
+        background_tasks.add_task(_enrich_code_bg, code, soa_id)
+        if populate_properties:
+            background_tasks.add_task(
+                _populate_biomedical_concept_properties_bg,
+                code,
+                concept_uid,
+                soa_id,
+            )

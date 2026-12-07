@@ -246,6 +246,23 @@ def _diff_freezes_limited(
             ["name", "epoch_uid", "member_of_timeline"],
         ),
         (
+            "eligibility_criteria",
+            "criterion_uid",
+            ["name", "identifier", "category_code", "text"],
+        ),
+        (
+            "study_design",
+            "soa_id",
+            [
+                "intervention_model_code",
+                "planned_sex",
+                "planned_age_min",
+                "planned_age_max",
+                "planned_age_unit_code",
+                "planned_age_is_approximate",
+            ],
+        ),
+        (
             "bc_surrogates",
             "surrogate_uid",
             ["name", "label", "reference"],
@@ -274,14 +291,24 @@ def _diff_freezes_limited(
 
     entity_diffs_all = {}
     for snap_key, uid_key, fields in _ENTITY_SPECS:
-        l_ents = l_snap.get(snap_key, []) or []
-        r_ents = r_snap.get(snap_key, []) or []
-        ea, er, ec = _diff_entity_list(l_ents, r_ents, uid_key, fields)
+        # A freeze taken before a section was captured has no key for
+        # it. Treat the section as unknown, not empty: comparing it with
+        # a newer freeze would otherwise list every entity as added or
+        # removed.
+        unavailable = snap_key not in l_snap or snap_key not in r_snap
+        ea, er, ec = [], [], []
+        if not unavailable:
+            l_ents = l_snap.get(snap_key) or []
+            r_ents = r_snap.get(snap_key) or []
+            # study_design is a single record, not a list of entities.
+            l_ents = [l_ents] if isinstance(l_ents, dict) else l_ents
+            r_ents = [r_ents] if isinstance(r_ents, dict) else r_ents
+            ea, er, ec = _diff_entity_list(l_ents, r_ents, uid_key, fields)
         entity_diffs_all[snap_key] = {
             "added": ea,
             "removed": er,
             "changed": ec,
-            "data_unavailable": snap_key not in l_snap or snap_key not in r_snap,
+            "data_unavailable": unavailable,
         }
 
     def _truncate(lst):

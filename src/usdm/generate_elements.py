@@ -2,7 +2,13 @@
 from typing import List, Dict, Any
 from soa_builder.web.db import _connect
 from soa_builder.web.utils import _nz
-from .usdm_utils import _get_transition_end_rule, _get_transition_start_rule
+from .usdm_utils import (
+    RULE_SLOTS,
+    _get_transition_end_rule,
+    _get_transition_start_rule,
+    embed_transition_rule,
+    transition_rule_first_owners,
+)
 
 
 def build_usdm_elements(soa_id: int) -> List[Dict[str, Any]]:
@@ -23,7 +29,19 @@ def build_usdm_elements(soa_id: int) -> List[Dict[str, Any]]:
 
     """
     conn = _connect()
-    cur = conn.cursor()
+    try:
+        out = _build_elements(conn.cursor(), soa_id)
+        # Persist any embedded copy uids allocated while building.
+        conn.commit()
+        return out
+    finally:
+        # On an error the uncommitted allocations are rolled back
+        # and the write lock released, not held until garbage
+        # collection.
+        conn.close()
+
+
+def _build_elements(cur: Any, soa_id: int) -> List[Dict[str, Any]]:
     cur.execute(
         "SELECT id,name,label,description,element_id,testrl,teenrl"
         " FROM element WHERE soa_id=? ORDER BY order_index",
@@ -45,7 +63,7 @@ def build_usdm_elements(soa_id: int) -> List[Dict[str, Any]]:
         for eid, iuid in cur.fetchall():
             iv_map.setdefault(eid, []).append(iuid)
 
-    conn.close()
+    first_owners = transition_rule_first_owners(cur, soa_id)
     out: List[Dict[str, Any]] = []
 
     for r in rows:
@@ -60,8 +78,16 @@ def build_usdm_elements(soa_id: int) -> List[Dict[str, Any]]:
         )
         intervention_ids = iv_map.get(row_id, [])
 
-        transition_start_rule_obj = _get_transition_start_rule(soa_id, testrl)
-        transition_end_rule_obj = _get_transition_end_rule(soa_id, teenrl)
+        transition_start_rule_obj, transition_end_rule_obj = (
+            embed_transition_rule(cur, soa_id, rule, element_id, slot, first_owners)
+            for rule, slot in zip(
+                (
+                    _get_transition_start_rule(soa_id, testrl),
+                    _get_transition_end_rule(soa_id, teenrl),
+                ),
+                RULE_SLOTS,
+            )
+        )
 
         element = {
             "id": element_id,

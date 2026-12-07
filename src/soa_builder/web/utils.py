@@ -1,6 +1,6 @@
 from .errors import MALFORMED_JSON_ERRORS, REMOTE_PAYLOAD_ERRORS
 import sqlite3
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 import json
 import logging
 import os
@@ -119,6 +119,13 @@ def iso_duration_to_days(iso_duration: str) -> float:
     if not iso_duration:
         return None
 
+    # A leading "-" (e.g. -P14D, before the anchor visit) negates the
+    # whole duration; the regex itself only matches the unsigned part.
+    sign = 1
+    if iso_duration.startswith("-"):
+        sign = -1
+        iso_duration = iso_duration[1:]
+
     m = _ISO_DURATION_RE.match(iso_duration)
     if not m:
         return None
@@ -134,12 +141,53 @@ def iso_duration_to_days(iso_duration: str) -> float:
     days += parts["minutes"] / (24.0 * 60.0)
     days += parts["seconds"] / (24.0 * 3600.0)
 
-    return days
+    return sign * days
+
+
+def format_study_day(days: Optional[float]) -> str:
+    """Format a day count for the matrix's Study Day row.
+
+    Whole days show without a decimal (-14.0 -> "-14", 0.0 -> "0").
+    A part day, from an hour or minute duration, keeps up to two
+    decimals (1.5 -> "1.5"). None (no timing) gives "".
+    """
+    if days is None:
+        return ""
+    if float(days).is_integer():
+        return str(int(days))
+    return f"{days:.2f}".rstrip("0").rstrip(".")
 
 
 def _nz(s: Optional[str]) -> Optional[str]:
     s = (s or "").strip()
     return s or None
+
+
+# Value of a "keep the current value" <option>. An edit row whose stored
+# value is not among a dropdown's options (its terms could not be
+# loaded, say) selects this option, and read_form_fields drops a field
+# sent with it, so saving the row leaves that value unchanged.
+KEEP_CURRENT = "__keep_current__"
+
+
+async def read_form_fields(request: Any, names: Iterable[str]) -> Dict[str, str]:
+    """Return the named fields the posted form actually sent.
+
+    Use this instead of ``Form(None)`` parameters on edit routes whose
+    update function reads ``None`` as "keep the current value".
+    FastAPI turns an empty form value into ``None``, so with
+    ``Form(None)`` choosing a "-- Select ... --" option or blanking a
+    field could never clear it. Here a field sent empty comes back as
+    ``""`` (the update then stores NULL) and a field not sent is
+    absent from the result (the update leaves it unchanged). A field
+    sent as KEEP_CURRENT is treated as not sent.
+    """
+    form = await request.form()
+    return {
+        name: str(form[name])
+        for name in names
+        if name in form and form[name] != KEEP_CURRENT
+    }
 
 
 def get_cdisc_api_key():
@@ -390,7 +438,11 @@ def get_epoch_parent_package_href_cached() -> str | None:
 
 
 def _next_uid_from_counter(
-    cur: Any, soa_id: int, prefix: str, seed_fn: Callable[[], int]
+    cur: Any,
+    soa_id: int,
+    prefix: str,
+    seed_fn: Callable[[], int],
+    resync: bool = False,
 ) -> str:
     """Return the next `{prefix}{N}` UID for this SoA from the durable
     uid_counter table, never reusing a freed number. Lazily seeds the
@@ -398,24 +450,45 @@ def _next_uid_from_counter(
     scan), so a SoA that already has UIDs picks up where its current
     numbering left off. Assumes `cur` is a sqlite cursor within an
     open transaction.
+
+    With `resync`, every call also runs seed_fn() and skips past any
+    number already in use. Use it for prefixes whose rows other
+    writers can create without this counter (legacy migrations,
+    restored snapshots), so the counter can never fall behind and
+    hand out a UID that already exists.
     """
     cur.execute(
-        "SELECT next_n FROM uid_counter WHERE soa_id=? AND prefix=?",
+        "SELECT 1 FROM uid_counter WHERE soa_id=? AND prefix=?",
         (soa_id, prefix),
     )
-    row = cur.fetchone()
-    if row is None:
-        n = seed_fn() + 1
+    seed = None
+    if cur.fetchone() is None:
+        seed = seed_fn()
+        # Another connection may create the row first; either way the
+        # UPDATE below then draws from it.
         cur.execute(
-            "INSERT INTO uid_counter (soa_id, prefix, next_n) VALUES (?,?,?)",
-            (soa_id, prefix, n + 1),
+            "INSERT OR IGNORE INTO uid_counter (soa_id, prefix, next_n) VALUES (?,?,?)",
+            (soa_id, prefix, seed + 1),
         )
-        return f"{prefix}{n}"
-    n = row[0]
+    elif resync:
+        seed = seed_fn()
+    # Advance first, then read back. The UPDATE takes the write lock,
+    # and the SELECT runs in the same transaction, so no other
+    # connection can advance the counter in between and two
+    # connections never take the same number. Reading first, as a
+    # separate SELECT, could race: Python's sqlite3 runs a SELECT
+    # before the first write in autocommit. (No UPDATE-returning clause:
+    # it needs SQLite 3.35+, and the linked SQLite is not pinned.)
     cur.execute(
-        "UPDATE uid_counter SET next_n=? WHERE soa_id=? AND prefix=?",
-        (n + 1, soa_id, prefix),
+        "UPDATE uid_counter SET next_n = MAX(next_n, ?) + 1"
+        " WHERE soa_id=? AND prefix=?",
+        ((seed + 1) if seed is not None else 0, soa_id, prefix),
     )
+    cur.execute(
+        "SELECT next_n - 1 FROM uid_counter WHERE soa_id=? AND prefix=?",
+        (soa_id, prefix),
+    )
+    (n,) = cur.fetchone()
     return f"{prefix}{n}"
 
 
@@ -471,6 +544,132 @@ def reserve_uid_floor(
         )
 
 
+def _sync_global_uid_counter(cur: Any, prefix: str, seed: int) -> None:
+    """Make sure global_uid_counter for prefix is past seed.
+
+    Never lowers the counter. The INSERT takes the write lock, so the
+    caller's next read of the counter sees every other connection's
+    committed draws.
+    """
+    cur.execute(
+        "INSERT OR IGNORE INTO global_uid_counter (prefix, next_n) VALUES (?,?)",
+        (prefix, seed + 1),
+    )
+    cur.execute(
+        "UPDATE global_uid_counter SET next_n = MAX(next_n, ?) WHERE prefix=?",
+        (seed + 1, prefix),
+    )
+
+
+def _next_global_uid(cur: Any, prefix: str, seed: int) -> str:
+    """Return the next `{prefix}{N}` from global_uid_counter, past seed.
+
+    For uids numbered across the workbench rather than per study. Like
+    _next_uid_from_counter, it advances and then reads back in one
+    transaction, so two connections never take the same number.
+    """
+    _sync_global_uid_counter(cur, prefix, seed)
+    cur.execute(
+        "UPDATE global_uid_counter SET next_n = next_n + 1 WHERE prefix=?",
+        (prefix,),
+    )
+    cur.execute("SELECT next_n - 1 FROM global_uid_counter WHERE prefix=?", (prefix,))
+    (n,) = cur.fetchone()
+    return f"{prefix}{n}"
+
+
+CONCEPT_GROUP_UID_PREFIX = "ConceptGroup_"
+# Every table that holds a concept group uid. Study rows point at a
+# group by uid, so a number any of them uses is never issued.
+CONCEPT_GROUP_UID_TABLES = (
+    "concept_group",
+    "activity_concept",
+    "activity_surrogate",
+    "biomedical_concept_surrogate",
+    "activity_grouping_extension",
+)
+
+
+def _concept_group_uid_seed(cur: Any) -> int:
+    best = 0
+    for table in CONCEPT_GROUP_UID_TABLES:
+        cur.execute(
+            f"SELECT DISTINCT concept_group_uid FROM {table}"
+            " WHERE concept_group_uid LIKE 'ConceptGroup_%'"
+        )
+        best = max(best, _max_numeric_suffix(cur.fetchall(), CONCEPT_GROUP_UID_PREFIX))
+    return best
+
+
+def get_next_concept_group_uid(cur: Any) -> str:
+    """Next custom ConceptGroup_N, never reusing a number (issue #437).
+
+    The counter is workbench-wide, since groups have no soa_id. Each
+    call also skips past every number a group or a study row uses, so
+    uids brought in by a bundle import, or left behind by a delete
+    before this counter existed, are never issued again.
+    """
+    return _next_global_uid(cur, CONCEPT_GROUP_UID_PREFIX, _concept_group_uid_seed(cur))
+
+
+def reserve_concept_group_uid(cur: Any, uid: str) -> None:
+    """Keep uid from being issued again. Call before deleting a group."""
+    floor = _max_numeric_suffix([(uid,)], CONCEPT_GROUP_UID_PREFIX)
+    _sync_global_uid_counter(
+        cur, CONCEPT_GROUP_UID_PREFIX, max(floor, _concept_group_uid_seed(cur))
+    )
+
+
+BC_SURROGATE_UID_PREFIX = "BiomedicalConceptSurrogate_"
+# Tables whose surrogate_uid column holds a BC surrogate uid.
+BC_SURROGATE_UID_TABLES = ("biomedical_concept_surrogate", "activity_surrogate")
+
+
+def _bc_surrogate_uid_seed(cur: Any) -> int:
+    """Highest surrogate number in use, in a table or the audit trail.
+
+    The audit is scanned so a deleted surrogate's number, recorded
+    only there, is never issued again.
+    """
+    best = 0
+    for table in BC_SURROGATE_UID_TABLES:
+        cur.execute(
+            f"SELECT DISTINCT surrogate_uid FROM {table}"
+            " WHERE surrogate_uid LIKE 'BiomedicalConceptSurrogate_%'"
+        )
+        best = max(best, _max_numeric_suffix(cur.fetchall(), BC_SURROGATE_UID_PREFIX))
+    cur.execute(
+        "SELECT before_json, after_json FROM biomedical_concept_surrogate_audit"
+    )
+    audited = []
+    for raw_values in cur.fetchall():
+        for raw in raw_values:
+            if not raw:
+                continue
+            try:
+                audited.append((json.loads(raw).get("surrogate_uid"),))
+            except MALFORMED_JSON_ERRORS:
+                continue
+    return max(best, _max_numeric_suffix(audited, BC_SURROGATE_UID_PREFIX))
+
+
+def get_next_bc_surrogate_uid(cur: Any) -> str:
+    """Next BiomedicalConceptSurrogate_N, never reusing a number (#467).
+
+    Surrogates are shared by every study, so the counter is
+    workbench-wide, like get_next_concept_group_uid.
+    """
+    return _next_global_uid(cur, BC_SURROGATE_UID_PREFIX, _bc_surrogate_uid_seed(cur))
+
+
+def reserve_bc_surrogate_uid(cur: Any, uid: str) -> None:
+    """Keep uid from being issued again, e.g. one a bundle brought in."""
+    floor = _max_numeric_suffix([(uid,)], BC_SURROGATE_UID_PREFIX)
+    _sync_global_uid_counter(
+        cur, BC_SURROGATE_UID_PREFIX, max(floor, _bc_surrogate_uid_seed(cur))
+    )
+
+
 ENCOUNTER_UID_PREFIX = "Encounter_"
 INSTANCE_UID_PREFIX = "ScheduledActivityInstance_"
 
@@ -491,6 +690,43 @@ def _instance_uid_seed(cur: Any, soa_id: int) -> int:
         (soa_id,),
     )
     return _max_numeric_suffix(cur.fetchall(), INSTANCE_UID_PREFIX)
+
+
+ELEMENT_UID_PREFIX = "StudyElement_"
+
+
+def _element_uid_seed(cur: Any, soa_id: int) -> int:
+    cur.execute(
+        "SELECT element_id FROM element WHERE soa_id=?"
+        " AND element_id LIKE 'StudyElement_%'",
+        (soa_id,),
+    )
+    return _max_numeric_suffix(cur.fetchall(), ELEMENT_UID_PREFIX)
+
+
+def get_next_element_uid(cur: Any, soa_id: int) -> str:
+    """Next unique StudyElement_N, never reusing a freed N.
+
+    Rollback re-points element children by this uid, so a deleted
+    element's uid must never go to a new element.
+    """
+    return _next_uid_from_counter(
+        cur,
+        soa_id,
+        ELEMENT_UID_PREFIX,
+        lambda: _element_uid_seed(cur, soa_id),
+        resync=True,
+    )
+
+
+def reserve_element_uid_floor(cur: Any, soa_id: int, uids) -> None:
+    reserve_uid_floor(
+        cur,
+        soa_id,
+        ELEMENT_UID_PREFIX,
+        uids,
+        lambda: _element_uid_seed(cur, soa_id),
+    )
 
 
 TIMELINE_UID_PREFIX = "ScheduleTimeline_"
@@ -792,6 +1028,75 @@ def get_next_study_identifier_uid(cur: Any, soa_id: int) -> str:
     return _next_uid_from_counter(cur, soa_id, "StudyIdentifier_", _seed)
 
 
+def _max_embedded_copy_suffix(cur: Any, soa_id: int, prefix: str) -> int:
+    """Max `{prefix}N` among the embedded copy uids of a SoA, so the
+    allocators that own a prefix never hand out a copy's uid."""
+    cur.execute(
+        "SELECT copy_uid FROM embedded_copy_uid WHERE soa_id=? AND copy_uid LIKE ?",
+        (soa_id, f"{prefix}%"),
+    )
+    return _max_numeric_suffix(cur.fetchall(), prefix)
+
+
+def _max_uid_in_audit(cur: Any, soa_id: int, table: str, col: str, prefix: str) -> int:
+    """Max `{prefix}N` recorded in an audit table's before/after JSON,
+    so a deleted row's uid is never reissued."""
+    best = 0
+    cur.execute(
+        f"SELECT before_json, after_json FROM {table} WHERE soa_id=?", (soa_id,)
+    )
+    for row in cur.fetchall():
+        for raw in row:
+            if not raw:
+                continue
+            try:
+                uid = json.loads(raw).get(col)
+            except MALFORMED_JSON_ERRORS:
+                continue
+            best = max(best, _max_numeric_suffix([(uid,)], prefix))
+    return best
+
+
+def get_next_transition_rule_uid(cur: Any, soa_id: int) -> str:
+    """Compute next unique TransitionRule_N for the given SOA."""
+    prefix = "TransitionRule_"
+
+    def _seed() -> int:
+        cur.execute(
+            "SELECT transition_rule_uid FROM transition_rule WHERE soa_id=?",
+            (soa_id,),
+        )
+        return max(
+            _max_numeric_suffix(cur.fetchall(), prefix),
+            _max_uid_in_audit(
+                cur, soa_id, "transition_rule_audit", "transition_rule_uid", prefix
+            ),
+            _max_embedded_copy_suffix(cur, soa_id, prefix),
+        )
+
+    return _next_uid_from_counter(cur, soa_id, prefix, _seed, resync=True)
+
+
+def get_next_geographic_scope_uid(cur: Any, soa_id: int) -> str:
+    """Compute next unique GeographicScope_N for the given SOA."""
+    prefix = "GeographicScope_"
+
+    def _seed() -> int:
+        cur.execute(
+            "SELECT scope_uid FROM amendment_geographic_scope WHERE soa_id=?",
+            (soa_id,),
+        )
+        return max(
+            _max_numeric_suffix(cur.fetchall(), prefix),
+            _max_uid_in_audit(
+                cur, soa_id, "amendment_geographic_scope_audit", "scope_uid", prefix
+            ),
+            _max_embedded_copy_suffix(cur, soa_id, prefix),
+        )
+
+    return _next_uid_from_counter(cur, soa_id, prefix, _seed, resync=True)
+
+
 # Helper function to generate new alias_code_uid value
 def get_next_alias_code_uid(cur: Any, soa_id: int) -> str:
     """Compute next unique AliasCode_N for the given SOA."""
@@ -802,9 +1107,12 @@ def get_next_alias_code_uid(cur: Any, soa_id: int) -> str:
             " WHERE soa_id=? AND alias_code_uid LIKE 'AliasCode_%'",
             (soa_id,),
         )
-        return _max_suffix(cur.fetchall())
+        return max(
+            _max_suffix(cur.fetchall()),
+            _max_embedded_copy_suffix(cur, soa_id, "AliasCode_"),
+        )
 
-    return _next_uid_from_counter(cur, soa_id, "AliasCode_", _seed)
+    return _next_uid_from_counter(cur, soa_id, "AliasCode_", _seed, resync=True)
 
 
 # Helper function to generate new code_uid value
@@ -818,9 +1126,12 @@ def get_next_code_uid(cur: Any, soa_id: int) -> str:
             " SELECT code_uid FROM code WHERE soa_id=? AND code_uid LIKE 'Code_%'",
             (soa_id, soa_id),
         )
-        return _max_suffix(cur.fetchall())
+        return max(
+            _max_suffix(cur.fetchall()),
+            _max_embedded_copy_suffix(cur, soa_id, "Code_"),
+        )
 
-    return _next_uid_from_counter(cur, soa_id, "Code_", _seed)
+    return _next_uid_from_counter(cur, soa_id, "Code_", _seed, resync=True)
 
 
 def get_next_biomedical_concept_property_uid(cur: Any, soa_id: int) -> str:
@@ -858,8 +1169,10 @@ def get_next_extension_attribute_uid(cur: Any, soa_id: int) -> str:
     """Compute next unique ExtensionAttribute_N for the given SOA.
 
     Scans activity_concept_dss, activity_concept_crf,
-    soa_tool_extension, and activity_grouping_extension to ensure the
-    seeded counter does not collide with any existing EA UID.
+    soa_tool_extension, and activity_grouping_extension. Resyncs on
+    every call: rollback and legacy data write these uids without the
+    counter, and USDM requires every id in a document to be unique.
+    Call once per uid; never derive further uids by adding to N.
     """
 
     def _seed() -> int:
@@ -892,7 +1205,57 @@ def get_next_extension_attribute_uid(cur: Any, soa_id: int) -> str:
         )
         return _max_suffix(cur.fetchall())
 
-    return _next_uid_from_counter(cur, soa_id, "ExtensionAttribute_", _seed)
+    return _next_uid_from_counter(
+        cur, soa_id, "ExtensionAttribute_", _seed, resync=True
+    )
+
+
+# Every column holding an ExtensionAttribute_N uid, in keep-first
+# order for dedupe_extension_attribute_uids. DSS and CRF rows come
+# first because freeze diffs compare their uids; the tool and
+# BC-grouping extensions are regenerated metadata.
+EXTENSION_ATTRIBUTE_UID_HOLDERS = (
+    ("activity_concept_dss", "extension_attribute_uid"),
+    ("activity_concept_crf", "extension_attribute_uid"),
+    ("activity_grouping_extension", "ea_outer_uid"),
+    ("activity_grouping_extension", "ea_scheme_uid"),
+    ("activity_grouping_extension", "ea_value_uid"),
+    ("soa_tool_extension", "ea_outer_uid"),
+    ("soa_tool_extension", "ea_name_uid"),
+    ("soa_tool_extension", "ea_version_uid"),
+    ("soa_tool_extension", "ea_date_uid"),
+)
+
+
+def dedupe_extension_attribute_uids(cur: Any, soa_id: Optional[int] = None) -> int:
+    """Give every ExtensionAttribute_N uid a single holder.
+
+    When a uid is held more than once within a SoA, the first holder
+    in EXTENSION_ATTRIBUTE_UID_HOLDERS order (lowest row id within a
+    column) keeps it and every other holder gets a fresh uid from the
+    counter. Scoped to soa_id when given, else every SoA. Returns the
+    number of uids reassigned.
+    """
+    where = " AND soa_id=?" if soa_id is not None else ""
+    args = (soa_id,) if soa_id is not None else ()
+    holders: Dict[tuple, list] = {}
+    for table, col in EXTENSION_ATTRIBUTE_UID_HOLDERS:
+        cur.execute(
+            f"SELECT soa_id, {col}, id FROM {table}"
+            f" WHERE {col} IS NOT NULL AND {col} != ''{where} ORDER BY id",
+            args,
+        )
+        for row_soa, uid, row_id in cur.fetchall():
+            holders.setdefault((row_soa, uid), []).append((table, col, row_id))
+    reassigned = 0
+    for (row_soa, _uid), held_by in holders.items():
+        for table, col, row_id in held_by[1:]:
+            cur.execute(
+                f"UPDATE {table} SET {col}=? WHERE id=?",
+                (get_next_extension_attribute_uid(cur, row_soa), row_id),
+            )
+            reassigned += 1
+    return reassigned
 
 
 def get_next_extension_class_uid(cur: Any, soa_id: int) -> str:
@@ -915,7 +1278,7 @@ def get_next_extension_class_uid(cur: Any, soa_id: int) -> str:
         )
         return _max_suffix(cur.fetchall())
 
-    return _next_uid_from_counter(cur, soa_id, "ExtensionClass_", _seed)
+    return _next_uid_from_counter(cur, soa_id, "ExtensionClass_", _seed, resync=True)
 
 
 def get_next_concept_uid(cur: Any, soa_id: int) -> str:
@@ -1045,6 +1408,31 @@ def get_study_timing_type(codelist_code: str) -> Dict[str, str]:
     return get_ddf_ct_codelist_map_by_submission(codelist_code)
 
 
+def _name_uid_options(rows: Iterable[tuple]) -> Dict[str, str]:
+    """Return {label: uid} for an edit-page dropdown, one entry per uid.
+
+    The label is the name. A name used by more than one row, or a
+    missing name, gets the uid appended so no row is dropped: a row
+    whose uid had no option would render with nothing selected, and
+    saving the row would post the select empty and clear the link.
+    """
+    rows = [(name, str(uid)) for name, uid in rows if uid]
+    counts: Dict[str, int] = {}
+    for name, _uid in rows:
+        if name is not None:
+            counts[str(name)] = counts.get(str(name), 0) + 1
+    options: Dict[str, str] = {}
+    for name, uid in rows:
+        if name is None or str(name) == "":
+            label = uid
+        elif counts[str(name)] > 1:
+            label = f"{name} ({uid})"
+        else:
+            label = str(name)
+        options[label] = uid
+    return options
+
+
 def get_conditions(soa_id: int) -> Dict[str, str]:
     """
     Return a dictionary of {name: condition_assignment_uid} from condition_assignment table
@@ -1062,10 +1450,7 @@ def get_conditions(soa_id: int) -> Dict[str, str]:
     )
     rows = cur.fetchall()
     conn.close()
-    return {
-        str(name): str(condition_assignment_uid)
-        for (name, condition_assignment_uid) in rows
-    }
+    return _name_uid_options(rows)
 
 
 def get_scheduled_activity_instance(soa_id: int) -> Dict[str, str]:
@@ -1090,7 +1475,7 @@ def get_scheduled_activity_instance(soa_id: int) -> Dict[str, str]:
     )
     rows = cur.fetchall()
     conn.close()
-    return {str(name): str(instance_uid) for (name, instance_uid) in rows}
+    return _name_uid_options(rows)
 
 
 def get_schedule_timeline(soa_id: int) -> Dict[str, str]:
@@ -1110,9 +1495,7 @@ def get_schedule_timeline(soa_id: int) -> Dict[str, str]:
     )
     rows = cur.fetchall()
     conn.close()
-    return {
-        str(name): str(schedule_timeline_uid) for (name, schedule_timeline_uid) in rows
-    }
+    return _name_uid_options(rows)
 
 
 def get_encounter_id(soa_id: int) -> Dict[str, str]:
@@ -1125,7 +1508,7 @@ def get_encounter_id(soa_id: int) -> Dict[str, str]:
     )
     rows = cur.fetchall()
     conn.close()
-    return {str(name): str(enc_uid) for (name, enc_uid) in rows if name is not None}
+    return _name_uid_options(rows)
 
 
 def get_epoch_uid(soa_id: int) -> Dict[str, str]:
@@ -1138,7 +1521,7 @@ def get_epoch_uid(soa_id: int) -> Dict[str, str]:
     )
     rows = cur.fetchall()
     conn.close()
-    return {str(name): str(epoch_uid) for (name, epoch_uid) in rows if name is not None}
+    return _name_uid_options(rows)
 
 
 def get_epoch_id(soa_id: int) -> Dict[str, str]:
@@ -2023,3 +2406,266 @@ def load_contact_mode_options(force: bool = False) -> List[dict[str, str]]:
     return _load_codelist_options(
         _contact_mode_cache, ENCOUNTER_CONTACT_MODE_CODELIST, force
     )
+
+
+# Allocators for the entities that can be embedded under several
+# owners in the USDM output (see get_embedded_copy_uid).
+_EMBEDDED_COPY_ALLOCATORS: Dict[str, Callable[[Any, int], str]] = {
+    "TransitionRule_": get_next_transition_rule_uid,
+    "GeographicScope_": get_next_geographic_scope_uid,
+    "Code_": get_next_code_uid,
+    "AliasCode_": get_next_alias_code_uid,
+}
+
+
+def _record_embedded_copy(
+    cur: Any,
+    soa_id: int,
+    owner_uid: str,
+    slot: str,
+    source_uid: str,
+    copy_uid: str,
+) -> Optional[str]:
+    """Record copy_uid for (owner_uid, slot, source_uid) and return the
+    uid now recorded for that key, or None if copy_uid is already held
+    by another key.
+
+    Another export may record the same key or claim the same uid
+    between our lookup and this insert. The insert then does nothing
+    and the uid that export recorded is returned, instead of a UNIQUE
+    error failing this export. A copy_uid drawn from the counter and
+    not used leaves a gap, which is fine: uids are never reused.
+    """
+    cur.execute(
+        "INSERT OR IGNORE INTO embedded_copy_uid"
+        " (soa_id, owner_uid, slot, source_uid, copy_uid) VALUES (?,?,?,?,?)",
+        (soa_id, owner_uid, slot, source_uid, copy_uid),
+    )
+    cur.execute(
+        "SELECT copy_uid FROM embedded_copy_uid"
+        " WHERE soa_id=? AND owner_uid=? AND slot=? AND source_uid=?",
+        (soa_id, owner_uid, slot, source_uid),
+    )
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def get_embedded_copy_uid(
+    cur: Any,
+    soa_id: int,
+    owner_uid: str,
+    slot: str,
+    source_uid: str,
+    claim: bool = False,
+) -> str:
+    """Return the uid of source_uid as embedded under owner_uid.slot.
+
+    The workbench stores one TransitionRule or GeographicScope row that
+    several owners use, but USDM embeds a copy under each owner and
+    needs every id in the document to be unique. One embedding uses
+    the stored uid; every other one gets its own {Entity}_N uid,
+    allocated once and persisted in embedded_copy_uid so it is the
+    same in every export.
+
+    With claim, the owner takes the stored uid itself unless another
+    owner has already claimed it. Claims are persisted too, so the
+    stored uid stays with the first owner that took it.
+    """
+    cur.execute(
+        "SELECT copy_uid FROM embedded_copy_uid"
+        " WHERE soa_id=? AND owner_uid=? AND slot=? AND source_uid=?",
+        (soa_id, owner_uid, slot, source_uid),
+    )
+    row = cur.fetchone()
+    if row:
+        return row[0]
+    if claim:
+        cur.execute(
+            "SELECT 1 FROM embedded_copy_uid WHERE soa_id=? AND copy_uid=?",
+            (soa_id, source_uid),
+        )
+        if cur.fetchone() is None:
+            recorded = _record_embedded_copy(
+                cur, soa_id, owner_uid, slot, source_uid, source_uid
+            )
+            if recorded:
+                return recorded
+    prefix = source_uid.rsplit("_", 1)[0] + "_"
+    allocator = _EMBEDDED_COPY_ALLOCATORS.get(prefix)
+    if allocator is None:
+        raise ValueError(f"No uid allocator for embedded copy {source_uid!r}")
+    recorded = _record_embedded_copy(
+        cur, soa_id, owner_uid, slot, source_uid, allocator(cur, soa_id)
+    )
+    if recorded is None:
+        raise sqlite3.IntegrityError(
+            f"Could not record an embedded copy of {source_uid} under {owner_uid}"
+        )
+    return recorded
+
+
+# embedded_copy_uid slot for the AliasCode wrapping a GeographicScope's
+# location Code; see get_location_alias_code_uid.
+LOCATION_ALIAS_SLOT = "code.AliasCode"
+
+
+def get_location_alias_code_uid(
+    cur: Any, soa_id: int, scope_uid: str, location_code_uid: str
+) -> str:
+    """Return the AliasCode uid wrapping a GeographicScope's location.
+
+    The location is stored as one Code row; USDM wraps it in an
+    AliasCode that has no row of its own. Its uid comes from the
+    AliasCode counter on first export and is kept in embedded_copy_uid
+    (owner scope_uid, slot LOCATION_ALIAS_SLOT), so it never repeats
+    another AliasCode id and stays the same in every export.
+    """
+    cur.execute(
+        "SELECT copy_uid FROM embedded_copy_uid"
+        " WHERE soa_id=? AND owner_uid=? AND slot=? AND source_uid=?",
+        (soa_id, scope_uid, LOCATION_ALIAS_SLOT, location_code_uid),
+    )
+    row = cur.fetchone()
+    if row:
+        return row[0]
+    recorded = _record_embedded_copy(
+        cur,
+        soa_id,
+        scope_uid,
+        LOCATION_ALIAS_SLOT,
+        location_code_uid,
+        get_next_alias_code_uid(cur, soa_id),
+    )
+    if recorded is None:
+        raise sqlite3.IntegrityError(
+            f"Could not record the location AliasCode of {scope_uid}"
+        )
+    return recorded
+
+
+def embed_with_owned_ids(
+    cur: Any,
+    soa_id: int,
+    owner_uid: str,
+    slot: str,
+    obj: Optional[Dict[str, Any]],
+    claim: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Return obj as embedded under owner_uid.slot, with every nested
+    USDM id replaced by that owner's uid for it (get_embedded_copy_uid).
+    When the owner claims the stored uid of obj, obj is returned as is.
+    """
+    if not obj:
+        return obj
+    top = get_embedded_copy_uid(cur, soa_id, owner_uid, slot, obj["id"], claim)
+    if top == obj["id"]:
+        return obj
+
+    def _copy(node: Any) -> Any:
+        if isinstance(node, list):
+            return [_copy(v) for v in node]
+        if not isinstance(node, dict):
+            return node
+        out = {k: _copy(v) for k, v in node.items()}
+        if node.get("id") and node.get("instanceType"):
+            out["id"] = (
+                top
+                if node is obj
+                else get_embedded_copy_uid(cur, soa_id, owner_uid, slot, node["id"])
+            )
+        return out
+
+    return _copy(obj)
+
+
+# USDM v4 StudyRole code (codelist C215480) for "Sponsor".
+SPONSOR_ROLE_CODE = "C70793"
+
+
+def sponsor_org_uid(cur: Any, soa_id: int) -> str:
+    """Return the organization_uid of the study sponsor, or ''.
+
+    USDM v4 identifies the sponsor by role, not organization type:
+    DDF00172 scopes the sponsor study identifier to "the organization
+    for the sponsor study role", DDF00201 allows exactly one sponsor
+    role and DDF00202 gives it exactly one organization. So the
+    sponsor is the single organization of the role coded C70793.
+
+    Returns '' when there is no sponsor role, or when its organization
+    list does not name exactly one organization of this study; the
+    USDM validator then reports the gap (DDF00201/DDF00202).
+    """
+    cur.execute(
+        "SELECT r.role_uid, r.organization_ids FROM role r"
+        " JOIN code c ON c.code_uid = r.code_uid AND c.soa_id = r.soa_id"
+        " WHERE r.soa_id = ? AND c.code = ?"
+        " ORDER BY r.order_index, r.id",
+        (soa_id, SPONSOR_ROLE_CODE),
+    )
+    roles = cur.fetchall()
+    if not roles:
+        return ""
+    if len(roles) > 1:
+        logger.warning(
+            "SOA %s has %d sponsor roles (DDF00201); using %s",
+            soa_id,
+            len(roles),
+            roles[0][0],
+        )
+    role_uid, raw_org_ids = roles[0]
+    try:
+        org_ids = json.loads(raw_org_ids) if raw_org_ids else []
+    except (TypeError, ValueError):
+        logger.warning("Sponsor role %s has malformed organization_ids", role_uid)
+        return ""
+    if len(org_ids) != 1:
+        return ""
+    cur.execute(
+        "SELECT 1 FROM organization WHERE soa_id = ? AND organization_uid = ?",
+        (soa_id, org_ids[0]),
+    )
+    return org_ids[0] if cur.fetchone() else ""
+
+
+# ---------------------------------------------------------------------------
+# Spreadsheet safety (issue #476)
+# ---------------------------------------------------------------------------
+
+# A spreadsheet app runs a CSV cell starting with one of these as a
+# formula (CSV / formula injection, CWE-1236).
+FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def csv_safe(value: Any) -> Any:
+    """Return value with a leading ' if it is text a spreadsheet app
+    would run as a formula; any other value unchanged.
+
+    For report exports only. Dataset files read by other tools (SDTM
+    trial design CSVs, the normalization pipeline) must keep their
+    values as they are.
+    """
+    if isinstance(value, str) and value.startswith(FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
+def csv_safe_row(row: Any) -> Any:
+    """csv_safe over every value of a DictWriter dict or a writer row."""
+    if isinstance(row, dict):
+        return {key: csv_safe(value) for key, value in row.items()}
+    return [csv_safe(value) for value in row]
+
+
+def defuse_xlsx_formulas(workbook: Any) -> None:
+    """Store every formula cell of an openpyxl workbook as text.
+
+    openpyxl stores a string starting with "=" as a formula. Exports
+    never write formulas on purpose, so any formula came from data.
+    The cell keeps its exact text. Call before the workbook is saved,
+    e.g. on writer.book inside a pd.ExcelWriter block.
+    """
+    for worksheet in workbook.worksheets:
+        for row in worksheet.iter_rows():
+            for cell in row:
+                if cell.data_type == "f":
+                    cell.data_type = "s"

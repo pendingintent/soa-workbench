@@ -1,3 +1,6 @@
+[![CI (Python)](https://github.com/pendingintent/soa-workbench/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/pendingintent/soa-workbench/actions/workflows/ci.yml?query=branch%3Amaster)
+[![Deploy to Azure App Service](https://github.com/pendingintent/soa-workbench/actions/workflows/azure-deploy.yml/badge.svg?branch=master)](https://github.com/pendingintent/soa-workbench/actions/workflows/azure-deploy.yml?query=branch%3Amaster)
+[![CodeQL](https://github.com/pendingintent/soa-workbench/actions/workflows/github-code-scanning/codeql/badge.svg?branch=master)](https://github.com/pendingintent/soa-workbench/actions/workflows/github-code-scanning/codeql)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 # SoA Workbench
@@ -122,7 +125,7 @@ CODELIST_EPOCH_TYPE=C99079
 CODELIST_ARM_TYPE=C174222
 CODELIST_ARM_DATA_ORIGIN_TYPE=C188727
 CODELIST_ROLE_TYPE=C215480
-CODELIST_ORGANIZATION_TYPE=C215480
+CODELIST_ORGANIZATION_TYPE=C188724
 CODELIST_AMENDMENT_REASON=C207415
 CODELIST_AMENDMENT_IMPACT_TYPE=C215481
 CODELIST_GEOGRAPHIC_SCOPE_TYPE=C207412
@@ -145,7 +148,7 @@ CODELIST_TIMING_RELATIVE_TO_FROM=C201265
 | `CODELIST_ARM_TYPE` | `C174222` | Arm Type |
 | `CODELIST_ARM_DATA_ORIGIN_TYPE` | `C188727` | Arm Data Origin Type |
 | `CODELIST_ROLE_TYPE` | `C215480` | Study Role Type |
-| `CODELIST_ORGANIZATION_TYPE` | `C215480` | Organization Type |
+| `CODELIST_ORGANIZATION_TYPE` | `C188724` | Organization Type |
 | `CODELIST_AMENDMENT_REASON` | `C207415` | Amendment Reason |
 | `CODELIST_AMENDMENT_IMPACT_TYPE` | `C215481` | Amendment Impact Type |
 | `CODELIST_GEOGRAPHIC_SCOPE_TYPE` | `C207412` | Geographic Scope Type |
@@ -263,19 +266,26 @@ The server reads `SOA_BUILDER_DB` from the environment (falls back to `soa_build
 
 ### Configuration
 
-The `.mcp.json` entry uses the absolute path to the venv console script:
+The repo's `.mcp.json` registers the server with paths relative to the
+repo root, so it works after cloning once the venv exists:
 
 ```json
 "soa-workbench": {
-  "command": "/path/to/.venv/bin/soa-mcp",
+  "command": ".venv/bin/soa-mcp",
   "args": [],
   "env": {
-    "SOA_BUILDER_DB": "/path/to/soa_builder_web.db"
+    "SOA_BUILDER_DB": "${SOA_BUILDER_DB:-soa_builder_web.db}"
   }
 }
 ```
 
-Update the paths to match your environment after cloning.
+Export `SOA_BUILDER_DB` before starting Claude Code to point the
+server at a different database.
+
+`.mcp.json` also registers `core-mcp` (CDISC CORE rules). It expects
+`core-mcp-server` and `cdisc-rules-engine` checked out next to this
+repo; set `CORE_MCP_DIR` and `CORE_DIR` (absolute paths) to use other
+locations.
 
 ---
 

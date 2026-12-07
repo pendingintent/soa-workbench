@@ -5,6 +5,7 @@ from typing import Optional, List
 from fastapi import APIRouter, HTTPException, Request, Form, Body
 from fastapi.responses import JSONResponse, HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
+from starlette.concurrency import run_in_threadpool
 
 from ..audit import _record_decision_instance_audit
 from ..db import _connect
@@ -14,6 +15,8 @@ from ..utils import (
     get_epoch_uid,
     get_next_decision_instance_uid,
     get_schedule_timeline,
+    get_scheduled_activity_instance,
+    read_form_fields,
     redirect_url_from_referer as _redirect_url,
     _nz as _nz,
 )
@@ -68,6 +71,9 @@ def ui_list_decision_instances(request: Request, soa_id: int):
     decision_instances = list_decision_instances(soa_id)
     schedule_timelines_options = get_schedule_timeline(soa_id)
     epoch_options = get_epoch_uid(soa_id)
+    # The row's default-condition select needs these, or saving a row
+    # posts a blank and clears its default condition.
+    instance_options = get_scheduled_activity_instance(soa_id)
 
     conn = _connect()
     cur = conn.cursor()
@@ -88,6 +94,7 @@ def ui_list_decision_instances(request: Request, soa_id: int):
             "decision_instances": decision_instances,
             "schedule_timelines_options": schedule_timelines_options,
             "epoch_options": epoch_options,
+            "instance_options": instance_options,
             "study_id": study_id,
             "study_label": study_label,
             "study_description": study_description,
@@ -302,26 +309,18 @@ def update_decision_instance(
 
 
 @router.post("/ui/soa/{soa_id}/decision_instances/{decision_instance_id}/update")
-def ui_update_decision_instance(
-    request: Request,
-    soa_id: int,
-    decision_instance_id: int,
-    name: Optional[str] = Form(None),
-    label: Optional[str] = Form(None),
-    description: Optional[str] = Form(None),
-    default_condition_uid: Optional[str] = Form(None),
-    epoch_uid: Optional[str] = Form(None),
-    member_of_timeline: Optional[str] = Form(None),
+async def ui_update_decision_instance(
+    request: Request, soa_id: int, decision_instance_id: int
 ):
-    payload = DecisionInstanceUpdate(
-        name=name,
-        label=label,
-        description=description,
-        default_condition_uid=default_condition_uid,
-        epoch_uid=epoch_uid,
-        member_of_timeline=member_of_timeline,
+    # A field sent empty clears it; one not sent is left unchanged (see
+    # read_form_fields). A blank name is ignored rather than stored.
+    fields = await read_form_fields(request, DecisionInstanceUpdate.model_fields)
+    if not (fields.get("name") or "").strip():
+        fields.pop("name", None)
+    payload = DecisionInstanceUpdate(**fields)
+    await run_in_threadpool(
+        update_decision_instance, soa_id, decision_instance_id, payload
     )
-    update_decision_instance(soa_id, decision_instance_id, payload)
     return RedirectResponse(
         url=_redirect_url(request, f"/ui/soa/{int(soa_id)}/decision_instances"),
         status_code=303,

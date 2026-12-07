@@ -8,6 +8,7 @@ from ..routers._freeze_helpers import _diff_freezes_limited
 from ..routers._freeze_helpers import _get_freeze
 from ..routers._freeze_helpers import _list_freezes
 from ..routers._freeze_helpers import _list_rollback_audit
+from ..utils import csv_safe_row, defuse_xlsx_formulas
 from ..utils import soa_exists
 from ..utils import table_has_columns as _table_has_columns
 from datetime import datetime
@@ -56,14 +57,16 @@ def export_reorder_audit_csv(soa_id: int):
             if op and op != idx:
                 moves.append(f"{vid}:{op}->{idx}")
         writer.writerow(
-            [
-                r.get("id"),
-                r.get("entity_type"),
-                r.get("performed_at"),
-                ",".join(map(str, old_order)),
-                ",".join(map(str, new_order)),
-                "; ".join(moves) if moves else "",
-            ]
+            csv_safe_row(
+                [
+                    r.get("id"),
+                    r.get("entity_type"),
+                    r.get("performed_at"),
+                    ",".join(map(str, old_order)),
+                    ",".join(map(str, new_order)),
+                    "; ".join(moves) if moves else "",
+                ]
+            )
         )
     output.seek(0)
     filename = f"soa_{soa_id}_reorder_audit.csv"
@@ -134,7 +137,7 @@ def export_xlsx(soa_id: int, left: Optional[int] = None, right: Optional[int] = 
         "SELECT a.id, bcs.surrogate_uid, bcs.name, bcs.label "
         "FROM activity_surrogate asr "
         "JOIN activity a ON a.activity_uid=asr.activity_uid AND a.soa_id=asr.soa_id "
-        "JOIN biomedical_concept_surrogate bcs ON bcs.surrogate_uid=asr.surrogate_uid AND bcs.soa_id=asr.soa_id "
+        "JOIN biomedical_concept_surrogate bcs ON bcs.surrogate_uid=asr.surrogate_uid "
         "WHERE asr.soa_id=?",
         (soa_id,),
     )
@@ -549,6 +552,8 @@ def export_xlsx(soa_id: int, left: Optional[int] = None, right: Optional[int] = 
             df.to_excel(writer, index=False, sheet_name="SoA")
             worksheet = writer.sheets["SoA"]
             _add_header_rows_to_worksheet(worksheet, enriched_instances)
+        # User text starting with "=" must not become a formula (#476).
+        defuse_xlsx_formulas(writer.book)
     bio.seek(0)
     # Dynamic filename pattern: studyid_version.xlsx
     # Determine study_id and version context
@@ -697,7 +702,7 @@ def export_html(soa_id: int, timeline: Optional[str] = None):
         "JOIN activity a "
         "  ON a.activity_uid=asr.activity_uid AND a.soa_id=asr.soa_id "
         "JOIN biomedical_concept_surrogate bcs "
-        "  ON bcs.surrogate_uid=asr.surrogate_uid AND bcs.soa_id=asr.soa_id "
+        "  ON bcs.surrogate_uid=asr.surrogate_uid "
         "WHERE asr.soa_id=?",
         (soa_id,),
     )

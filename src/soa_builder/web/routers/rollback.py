@@ -7,7 +7,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 
-from ..utils import soa_exists
+from ..utils import defuse_xlsx_formulas, soa_exists
 
 TEMPLATES_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "templates")
 templates = Jinja2Templates(directory=TEMPLATES_DIR)
@@ -77,6 +77,7 @@ def export_rollback_audit_xlsx(soa_id: int):
     bio = io.BytesIO()
     with pd.ExcelWriter(bio, engine="openpyxl") as writer:
         df.to_excel(writer, index=False, sheet_name="RollbackAudit")
+        defuse_xlsx_formulas(writer.book)
     bio.seek(0)
     filename = f"soa_{soa_id}_rollback_audit.xlsx"
     return StreamingResponse(
@@ -135,6 +136,7 @@ def export_reorder_audit_xlsx(soa_id: int):
     bio = io.BytesIO()
     with pd.ExcelWriter(bio, engine="openpyxl") as writer:
         df.to_excel(writer, index=False, sheet_name="ReorderAudit")
+        defuse_xlsx_formulas(writer.book)
     bio.seek(0)
     filename = f"soa_{soa_id}_reorder_audit.xlsx"
     return StreamingResponse(
