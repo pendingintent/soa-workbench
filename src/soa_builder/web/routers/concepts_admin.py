@@ -6,7 +6,7 @@ from ..services import concepts as concepts_service
 from fastapi import APIRouter
 from ..utils import get_cdisc_api_key as _get_cdisc_api_key
 from ..utils import get_concepts_override as _get_concepts_override
-from ..utils import soa_exists
+from ..utils import csv_safe_row, soa_exists
 from fastapi import HTTPException
 from fastapi import Request
 from fastapi.responses import HTMLResponse
@@ -230,7 +230,10 @@ def ui_bc_unassigned_concepts_export_csv():
     out = io.StringIO()
     writer = csv.DictWriter(out, fieldnames=["code", "title"])
     writer.writeheader()
-    writer.writerows({"code": c["code"], "title": c.get("title", "")} for c in concepts)
+    # Titles come from the CDISC Library (#476).
+    writer.writerows(
+        csv_safe_row({"code": c["code"], "title": c.get("title", "")}) for c in concepts
+    )
     buf = io.BytesIO(out.getvalue().encode("utf-8"))
     return StreamingResponse(
         buf,

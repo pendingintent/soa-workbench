@@ -28,7 +28,7 @@ from fastapi.templating import Jinja2Templates
 from ..audit import _record_activity_audit, _record_bc_surrogate_audit
 from ..db import _connect
 from ..schemas import BCSurrogateCreate, BCSurrogateUpdate
-from ..utils import get_next_bc_surrogate_uid, soa_exists
+from ..utils import csv_safe_row, get_next_bc_surrogate_uid, soa_exists
 
 router = APIRouter()
 ui_router = APIRouter()
@@ -511,7 +511,8 @@ def ui_export_bc_surrogates_csv():
     out = io.StringIO()
     writer = csv.DictWriter(out, fieldnames=_EXPORT_FIELDS)
     writer.writeheader()
-    writer.writerows(_surrogates_csv_rows(surrogates))
+    # Names and descriptions are free text (#476).
+    writer.writerows(csv_safe_row(row) for row in _surrogates_csv_rows(surrogates))
     return StreamingResponse(
         io.BytesIO(out.getvalue().encode("utf-8")),
         media_type="text/csv",
