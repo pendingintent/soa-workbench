@@ -21,6 +21,7 @@ this file decays as fast as the code changes.
 2. **Foreign keys (decided 2026-11-16, accepted limitation)**: the whole schema declares only 2 FKs (`element.soa_id` and `element_audit.soa_id` -> `soa.id`), and a copy of the real DB has 0 violations. Turning on `PRAGMA foreign_keys=ON` would enforce almost nothing and risks delete-order failures. Real referential integrity would need table rebuilds, because SQLite cannot add an FK with ALTER. Do not raise this as an open issue.
 3. **`soa_id` indexes**: `_migrate_index_all_soa_id_tables` indexes every soa-scoped table that lacks a leading `soa_id` index, and `tests/test_soa_id_indexes.py` enforces it. Do not report missing `soa_id` indexes without checking that test first.
 4. **`src/soa_builder/normalization.py:334`** uses raw `sqlite3.connect()` - out of scope (CLI tool, not the web app), but worth noting if normalization.py is ever brought into the web layer.
+5. **Per-row DB lookups remain in three generators (verified 2026-12-22)**, each opening a new connection through an uncached `usdm_utils.py` helper: `generate_study_cells.py:37` (`_get_element_ids`), `generate_study_timings.py:105,121` (`_get_timing_code_values`, up to 2 per timing), `generate_scheduled_decision_instances.py:71` (`_get_condition_assignments`).
 
 **Resolved since last review** (do not cite these as open issues): the old
 freezes.py rogue `_connect()`, the `activity_uid` UID-immutability
