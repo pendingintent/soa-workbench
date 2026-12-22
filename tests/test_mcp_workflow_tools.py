@@ -32,6 +32,12 @@ def test_every_tool_has_a_handler():
             pass  # handler exists; required args missing
 
 
+def test_list_design_entities_description_names_every_entity():
+    tool = next(t for t in _TOOLS if t.name == "list_design_entities")
+    for entity in tool.inputSchema["properties"]["entity"]["enum"]:
+        assert entity.replace("_", " ") in tool.description, entity
+
+
 def test_freeze_rollback_workflow():
     soa_id = _new_soa("MCP freeze workflow")
     _dispatch("create_activity", {"soa_id": soa_id, "name": "Vitals"})

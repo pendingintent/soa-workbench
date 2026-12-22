@@ -16,7 +16,7 @@ success.  All paths below are relative to the repo root.
 
 ## Prerequisites
 
-Python 3.9+ and the project venv.  The venv must be activated before any
+Python 3.11+ and the project venv.  The venv must be activated before any
 command:
 
 ```bash
@@ -109,7 +109,7 @@ Then open `http://localhost:8000/` in a browser.  Not useful headless.
 
 ```bash
 source .venv/bin/activate
-pytest                   # ~257 tests, uses soa_builder_web_tests.db
+pytest                   # full suite, uses soa_builder_web_tests.db
 ```
 
 ## Gotchas
@@ -120,13 +120,13 @@ pytest                   # ~257 tests, uses soa_builder_web_tests.db
   if you need to verify the display name.
 
 - **Startup fetches remote CDISC API data.**  The lifespan handler preloads
-  ~1350 CDISC concepts and ~1326 SDTM specializations from the live API.
-  This adds ~6 s to cold start.  CRF specializations log an error if the
-  local CoSMOS server (port 8000) is absent — harmless; count returns 0.
+  biomedical concepts, SDTM and CRF specializations and concept groups from
+  the CDISC Library, which slows a cold start.  A failed preload is logged
+  as an error and does not stop the server.
 
 - **`SOA_BUILDER_DB` must be set to avoid polluting the production DB.**
   The smoke script sets it automatically.  For ad-hoc use always pass it
-  explicitly.  See `MEMORY.md` entry `feedback_smoke_test_isolation.md`.
+  explicitly.
 
 - **Concurrent WAL readers are fine; avoid mid-transaction close.**  The
   `_connect()` helper in `db.py` sets WAL mode and busy timeout.  All

@@ -1,6 +1,6 @@
 ---
 name: soa-usdm-mapping-patterns
-description: Core SoA-to-USDM entity mapping rules, IG 1.14 procedure, and QA checklist for this agent's domain
+description: Core SoA-to-USDM entity mapping rules, SoA mapping procedure, and QA checklist for this agent's domain
 metadata:
   type: reference
 ---
@@ -31,13 +31,14 @@ Instances = temporal schedule (visits, timepoints).
 
 ## Normative sources
 
-- **USDM v4.0 Section 4.14** - the SoA model itself: StudyCell,
-  ScheduleTimeline, ScheduledActivityInstance, Encounter, StudyElement
-  and their relationships.
-- **USDM v4.0 Implementation Guide Section 1.14** - protocol SoA table
-  → USDM diagram mapping rules.
+- **USDM-IG v4.0 Section 4.10, Arms and Epochs** - StudyArm,
+  StudyEpoch, StudyCell, StudyElement.
+- **USDM-IG v4.0 Section 4.14, Study Timing** - ScheduleTimeline,
+  ScheduledActivityInstance, Timing, unscheduled visits.
+- **USDM-IG v4.0 Section 4.25, Schedule of Activity Views** - how an
+  SoA table corresponds to a timeline.
 
-## IG 1.14 mapping procedure
+## SoA mapping procedure (this project's, not the IG's)
 
 1. Enumerate epochs as columns.
 2. Enumerate arms as rows.
@@ -47,7 +48,9 @@ Instances = temporal schedule (visits, timepoints).
 5. Create StudyCells as arm+epoch+element junctions.
 6. Handle scheduled vs. unscheduled/PRN visits via separate timeline
    handling.
-7. Capture timing (offsets, windows, anchors) on each instance.
+7. Capture timing as Timing objects in `ScheduleTimeline.timings`, each
+   referencing the instances it relates; instances have no timing
+   attributes.
 8. Set `mainTimeline` on the primary SoA.
 9. Validate full arm x epoch x visit x activity coverage.
 
@@ -56,8 +59,8 @@ Instances = temporal schedule (visits, timepoints).
 - Every StudyCell has >=1 ElementId.
 - Every ScheduledActivityInstance is anchored in a ScheduleTimeline.
 - `mainTimeline` is designated for the primary SoA.
-- Timing params (offset, window before/after, anchor) present where
-  required.
+- Each Timing has its type, value and from/to instances, plus a window
+  where the protocol gives one.
 - No orphaned entities.
 
 ## Scope boundary
@@ -65,7 +68,7 @@ Instances = temporal schedule (visits, timepoints).
 This agent owns temporal SoA mapping only (StudyCell,
 ScheduleTimeline, ScheduledActivityInstance, Encounter, timings). It
 defers general USDM-IG/entity/terminology questions (e.g.
-StudyProtocolVersion vs. StudyProtocolDocument) to
+StudyDefinitionDocument vs. StudyDefinitionDocumentVersion) to
 `usdm-implementation-expert` - see that agent's MEMORY.md for the
 reverse pointer.
 
