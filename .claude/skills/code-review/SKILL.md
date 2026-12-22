@@ -18,32 +18,30 @@ documented for this codebase.
 
 1. **Database isolation (the #1 project rule).**
    - Web routers MUST use `from ..db import _connect`.
-   - USDM generators MUST use the app re-export
-     (`from soa_builder.web.app import _connect`).
-   - **Flag any raw `sqlite3.connect()`** — it bypasses WAL mode,
-     busy_timeout, and the test-DB isolation guard. (Known offender:
-     `src/soa_builder/web/routers/freezes.py` defining its own local
-     `_connect`.)
+   - USDM generators MUST use `from soa_builder.web.db import _connect`.
+   - **Flag any raw `sqlite3.connect()`** in the web app or generators —
+     it bypasses WAL mode, busy_timeout, and the test-DB isolation guard.
    - Never write to the production DB (`soa_builder_web.db`) from tests
      or ad-hoc scripts; tests use `soa_builder_web_tests.db`.
 
 2. **UID rules.** Auto-generated UIDs follow `{EntityName}_{id}`, are
-   monotonic (max+1, never refill gaps), and are immutable once
+   monotonic (never reissued, even after a delete), and are immutable once
    assigned. Flag any UID that gets recomputed/reused (e.g. an
    `activity_uid` rebuilt from `order_index` on reorder/delete).
 
 3. **Audit trail.** Entity mutations (create/update/delete) MUST call the
-   matching `_record_*_audit` helper with before/after state. Note that
-   `audit.py` swallows exceptions (logs a warning only) — a missing audit
-   call therefore fails silently, so verify the call exists.
+   matching `_record_*_audit` helper with before/after state. Failed
+   audit writes are logged at ERROR and fail the test that caused them;
+   a missing call gives no signal, so verify the call exists.
 
 4. **Connection lifecycle.** Flag connection leaks (e.g. an early
    `return`/`raise` before `conn.close()`), and mid-transaction commits
    that can persist partial state on a later failure. Prefer
    `with`-managed connections.
 
-5. **Migrations.** New schema changes belong in `migrate_database.py`
-   (wired through the lifespan event in `app.py`), not ad-hoc DDL.
+5. **Migrations.** New schema changes belong in a new module under
+   `web/migrations/` (see its `README.md`), not in ad-hoc DDL or the
+   frozen `migrate_database.py`.
 
 ## General checks
 

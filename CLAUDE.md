@@ -24,7 +24,9 @@ Clinical trial Schedule of Activities (SoA) workbench: FastAPI web app + CLI too
 ### Imports
 - Place imports at the top of the file
 - Group imports in order: standard library, third-party, local
-- Use absolute imports over relative imports
+- Inside `src/soa_builder/web/`, import siblings relatively
+  (`from ..db import _connect` in routers); in `src/usdm/`, import web
+  modules absolutely (`from soa_builder.web.db import _connect`)
 - One import per line (except `from x import a, b`)
 
 ```python
@@ -182,7 +184,10 @@ decision.
 
 ### UID Generation
 - Auto-generated UIDs follow pattern: `{EntityName}_{incrementing_id}`
-- UIDs are monotonic (max+1, never fills gaps after deletes)
+- UIDs are monotonic and never reissued, even after a delete. Use the
+  entity's existing allocator (`get_next_*_uid` in `web/utils.py` or the
+  router's `_next_*_uid`); max+1 over live rows alone would reissue a
+  deleted row's UID
 - Once assigned, UIDs are immutable
 
 ### Audit Trail
@@ -216,8 +221,8 @@ the main CDISC Library API. Set `CDISC_CRF_API_KEY` /
   alternate codelist.
 
 ## Reference Documentation
-- `README_endpoints.md` - Complete API reference with curl examples (165+ endpoints)
-- `docs/api_endpoints.csv` - Sortable endpoint catalog
+- `help/README_endpoints.md` - Complete API reference with curl examples (165+ endpoints)
+- `help/api_endpoints.csv` - Sortable endpoint catalog
 - `README.md` for description of project
 
 

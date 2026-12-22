@@ -133,7 +133,7 @@ KEY RULES:
 1. Every ScheduledDecisionInstance MUST have at least one ConditionAssignment (cardinality 1..*).
 2. For switch-type decisions (multiple paths), a "default" condition SHOULD be specified via the defaultCondition attribute (inherited from ScheduledInstance) for the case when none of the named conditions are satisfied.
 3. Each ConditionAssignment points to exactly one ScheduledInstance as its conditionTarget.
-4. The conditionTarget can be ANY ScheduledInstance — meaning it can point forward to another ScheduledActivityInstance, to a ScheduleTimelineExit, or even back to a previous instance to create a cycle.
+4. The conditionTarget can be ANY ScheduledInstance (activity or decision), including a previous instance to create a cycle. It cannot be a ScheduleTimelineExit, which is not a ScheduledInstance; exits are reached through `ScheduledActivityInstance.timelineExit`.
 5. ScheduledDecisionInstances can create cycles (loops) in the timeline — the conditionTarget may reference an earlier instance to repeat a sequence.
 
 ---
@@ -159,7 +159,7 @@ In the USDM timeline diagrams:
 From project generators:
 - ScheduledActivityInstance: instanceType = "ScheduledActivityInstance"
 - ScheduledDecisionInstance: instanceType = "ScheduledDecisionInstance"
-- ConditionAssignment: instanceType = "Condition"  ← NOTE: project uses "Condition" not "ConditionAssignment"
+- ConditionAssignment: instanceType = "ConditionAssignment"
 
 ---
 

@@ -35,14 +35,6 @@ silently fall back to guessing DDF##### rule content.
   (`schema/USDM_API_v*.json`) and a validation notebook; no rule
   text/descriptions/severity.
 
-## Where a real DDF rule was found (single instance, not SoA-scoped)
-`src/usdm/generate_study_identifiers.py` line 19 has a code comment
-"Matches DDF00005: type.code = C70793 AND type.codeSystem =
-http://www.cdisc.org" — this is about StudyIdentifier/Organization
-(Clinical Study Sponsor), not a Schedule-of-Activities entity. It's a
-genuine verified DDF rule ID embedded as implementation commentary, but
-out of scope for SoA-focused rule catalogs.
-
 ## Where real DDF/CORE rule definitions likely DO live (outside soa-workbench scope)
 Not used for the 2026-07-07 SoA validation-rules task because the user
 scoped fallback material strictly to the soa-workbench repo, but noted

@@ -16,7 +16,7 @@ Tools:
   list_activities           List study activities for a SoA
   create_activity           Add a new study activity
   assign_instance_activity  Mark an activity as scheduled at a SAI
-  get_soa_matrix            Return the visits-x-activities matrix
+  get_soa_matrix            Return the instances-x-activities matrix
   get_usdm_json             Generate a USDM component as JSON
   get_define_json           Generate a Define-JSON document
   list_freezes / create_freeze / rollback_preview / rollback_freeze /
@@ -90,7 +90,10 @@ _TOOLS = [
     ),
     types.Tool(
         name="create_soa",
-        description="Create a new Schedule of Activities. Returns the new soa_id.",
+        description=(
+            "Create a new Schedule of Activities. Returns the new SoA; its id "
+            "is the soa_id other tools take."
+        ),
         inputSchema={
             "type": "object",
             "properties": {
@@ -253,7 +256,7 @@ _TOOLS = [
     types.Tool(
         name="get_soa_matrix",
         description=(
-            "Return the full visits-x-activities matrix for a SoA. "
+            "Return the full instances-x-activities matrix for a SoA. "
             "Includes instances (ScheduledActivityInstances), activities, and cells "
             "(instance_id + activity_id pairs where an activity is scheduled). "
             "Use instance_id values with assign_instance_activity."
@@ -427,7 +430,10 @@ _TOOLS += [
     ),
     types.Tool(
         name="list_design_entities",
-        description="List a SoA's epochs, arms, elements, study cells or instances.",
+        description=(
+            "List a SoA's epochs, arms, elements, study cells, instances or "
+            "decision instances."
+        ),
         inputSchema={
             "type": "object",
             "properties": {"soa_id": _SOA_PROP, "entity": _ENTITY_PROP},
