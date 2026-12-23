@@ -29,6 +29,15 @@ templates = Jinja2Templates(
 )
 
 
+def _reject_own_timeline(
+    timeline_id: Optional[str], member_of_timeline: Optional[str]
+) -> None:
+    """Raise 400 if the sub timeline is the instance's own timeline."""
+    sub_timeline = _nz(timeline_id)
+    if sub_timeline and sub_timeline == _nz(member_of_timeline):
+        raise HTTPException(400, "Sub timeline cannot be the instance's own timeline")
+
+
 # API endpoint to list timeline instances for SOA
 @router.get("/soa/{soa_id}/instances", response_class=JSONResponse, response_model=None)
 def list_instances(soa_id: int):
@@ -123,6 +132,7 @@ def create_instance(soa_id: int, payload: InstanceCreate):
     name = (payload.name or "").strip()
     if not name:
         raise HTTPException(400, "Instance name required")
+    _reject_own_timeline(payload.timeline_id, payload.member_of_timeline)
 
     conn = _connect()
     cur = conn.cursor()
@@ -278,6 +288,11 @@ def update_instance(soa_id: int, instance_id: int, payload: InstanceUpdate):
         if payload.member_of_timeline is not None
         else before["member_of_timeline"]
     )
+    try:
+        _reject_own_timeline(new_timeline_id, new_member_of_timeline)
+    except HTTPException:
+        conn.close()
+        raise
 
     cur.execute(
         "UPDATE instances SET name=?, label=?, description=?, default_condition_uid=?, epoch_uid=?, "
